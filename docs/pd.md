@@ -32,3 +32,19 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 ./run.sh tools/probe.py "${args[@]}" \
 3. 查看 `PD_OK`：P 应为 `cached=0`，D 应为 `cached=4`。缺失、部分命中或静默重算都会导致验证失败。D 的逐步记录中首步应只有 `ids=[369]` 和 `positions=[4]`。比较工具在首个 top-1 分叉处停止比较，保存报告并返回非零状态。
 
 当前只支持一次短文本请求，不启用本地前缀缓存、投机解码、多模态或跨并行度转换。完整提示必须放得进批次。回读会强制同步，且整页传输包括未使用区域，勿用作性能数据。目录含可还原的提示、模型状态和得分，不能公开、混用或作为不可信输入；完成后核对路径并按本地数据保留要求清理。见[真机结果](validation.md)。
+
+## 原生传输依赖核对
+
+`SupportsHMA` 只是允许连接器接入混合缓存管理器，不保证它能传输所有页。在锁定的 vllm-ascend `cf929ec9bcb1` 中，优先考察新版 Mooncake Pull：`distributed/kv_transfer/kv_p2p/mooncake/base_worker.py` 有共享页、循环页和 Mamba 分支。传输引擎在 worker 初始化时才加载 `mooncake.engine` 或 `memfabric_hybrid`。**只导入调度器不能证明可传输。** 上游 NIXL 的默认设备映射不包含 NPU；AscendStore 共享池的双状态约束也不能直接用于只有一份短卷积状态的 PLE。
+
+以下只检查当前隔离解释器的可见模块，不导入传输库、不安装依赖、不打开监听端口。ts-87 实测前三项均指向隔离构建或已校验的补充依赖，后十项全部不可见。因此未做网络或 RDMA 验收，也没有用模拟传输替代。需要先提供与 ARM64、CANN 和 910A 兼容的可信传输环境，再验证两端初始化、各组页注册、实际命中、页内容和续写；不能只更换连接器名。
+
+```bash
+./run.sh - <<'PY'
+from importlib.util import find_spec
+for name in ("vllm", "vllm_ascend", "safetensors", "mooncake", "memfabric_hybrid",
+             "memcache_hybrid", "nixl", "lmcache", "mori", "ucm", "yr", "flexkv", "hf3fs_fuse"):
+    spec = find_spec(name)
+    print(name, spec.origin if spec is not None else "absent")
+PY
+```
