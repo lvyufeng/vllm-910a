@@ -179,6 +179,141 @@ def _install_tree(stack, layers, method_type, mode):
     return calls
 
 
+def _cube_sites():
+    return {f"{i}.{branch}" for i in range(4) for branch in ("qkv", "shared", "attn", "mlp")}
+
+
+class _CubeControl:
+    """Override one local projection, keeping the existing layer, TP and cache logic."""
+
+    def __init__(self, stack, key, projection, method_type, library):
+        if __package__:
+            from .short_projection_910a import banded_hc_weight
+        else:
+            from short_projection_910a import banded_hc_weight
+
+        self.key, self.library = key, library
+        self.layer, self.method, self.weight = projection, projection.quant_method, projection.weight
+        self.sizes = []
+        self.op = None
+        idx, branch = key.split(".")
+        self.prefix = f"layer.{idx}."
+        self.branch = branch
+        self.hc = branch in ("attn", "mlp")
+        shape = (272, 8192) if self.hc else (1536 if branch == "qkv" else 128, 2048)
+        if (
+            type(self.method) is not method_type
+            or projection.bias is not None
+            or projection.custom_op is not None
+            or projection.gather_output
+            or projection.tp_size != (1 if self.hc else 8)
+            or self.weight.shape != shape
+            or self.weight.dtype != (torch.bfloat16 if self.hc else torch.float16)
+        ):
+            raise ValueError(f"Unexpected Cube projection at {key}")
+        self.source = self.weight.detach().to("cpu", copy=True).contiguous()
+        self.encoded = self.source
+        self.split = ()
+        if self.hc:
+            self.encoded, self.inverse, _, self.split = banded_hc_weight(self.source)
+            if self.split != ((69,) if key == "3.mlp" else ()):
+                raise ValueError(f"Unexpected HC split map at {key}")
+        elif not torch.isfinite(self.source).all():
+            raise ValueError(f"Non-finite Cube weight at {key}")
+        _override(stack, self.method, "apply", self.apply)
+
+    def apply(self, layer, x, bias=None):
+        if __package__:
+            from .short_projection_910a import ShortProjection, restore_hc
+        else:
+            from short_projection_910a import ShortProjection, restore_hc
+
+        if (
+            layer is not self.layer
+            or layer.weight is not self.weight
+            or layer.quant_method is not self.method
+            or bias is not None
+        ):
+            raise ValueError(f"Unexpected Cube owner, weight or bias at {self.key}")
+        if (
+            x.ndim != 2
+            or not 1 <= len(x) <= 16
+            or x.shape[1] != self.weight.shape[1]
+            or x.device != self.weight.device
+            or x.dtype != torch.float16
+        ):
+            raise ValueError("Expected 1..16 FP16 input rows for Cube prefill")
+        # Use the actual forward stream, which need not be the RPC stream.
+        if self.op is None:
+            self.op = ShortProjection(self.encoded, self.library, self.weight.device)
+            if self.hc:
+                self.inverse = self.inverse.to(self.weight.device, copy=True)
+        y = self.op(x)
+        if y.shape != (len(x), len(self.weight)) or y.dtype != torch.float32 or y.device != x.device:
+            raise ValueError("Unexpected Cube accumulator")
+        if self.hc:
+            restore_hc(y, self.inverse, self.split)
+        self.sizes.append(len(x))
+        return y.half()
+
+    def verify(self, records, chunks):
+        if (
+            self.sizes != chunks
+            or "apply" in vars(self.method)
+            or self.layer.quant_method is not self.method
+            or self.layer.weight is not self.weight
+            or _digest(self.weight.detach().cpu().contiguous()) != _digest(self.source)
+        ):
+            raise ValueError(f"Incomplete Cube calls or unrestored projection at {self.key}")
+        errors = []
+        w = self.source[: 260 if self.hc else len(self.source)].double()
+        for i in range(len(chunks)):
+            tag = f"{i}.{self.prefix}"
+            if self.hc:
+                tag += f"hc.{self.branch}."
+                x = records[tag + "norm"]
+                y = torch.cat([records[tag + "down"], records[tag + "inject"]], -1)
+            elif self.branch == "qkv":
+                x = records[tag + "attn.input"]
+                y = records[tag + ("qkv_proj" if self.key == "3.qkv" else "in_proj_qkvz")]
+            else:
+                x, y = records[tag + "shared.input"], records[tag + "shared.gate_up"]
+            if (
+                x.dtype != torch.half
+                or y.dtype != torch.half
+                or x.shape != (chunks[i], w.shape[1])
+                or y.shape != (chunks[i], len(w))
+            ):
+                raise ValueError(f"Unexpected recorded operands at {self.key}")
+            ref = x.double() @ w.T
+            delta = (y.double() - ref).abs()
+            bound = (x.double().abs() @ w.abs().T) * 2e-5 + 1e-7
+            # Include the final half-precision rounding, not just the inner product error.
+            bound += torch.finfo(torch.half).eps * 0.5 * (ref.abs() + bound)
+            if not torch.isfinite(delta).all() or (delta > bound).any():
+                raise AssertionError(f"Live Cube output outside numerical guard at {self.key}")
+            errors.append(float(delta.max()))
+        return dict(calls=self.sizes, source=_digest(self.source), split=list(self.split), max_abs_to_fp64=errors)
+
+
+def _install_cube(stack, layers, method_type, library):
+    controls = {}
+    for key in sorted(_cube_sites()):
+        idx, branch = key.split(".")
+        block = layers[int(idx)]
+        if branch == "shared":
+            projection = block.mlp.shared_expert.gate_up_proj
+        elif branch == "qkv":
+            projection = block.self_attn.qkv_proj if idx == "3" else block.linear_attn.in_proj_qkvz
+        else:
+            hc = getattr(block, branch + "_hyper_connection")
+            if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
+                raise ValueError("Unexpected HC split for Cube prefill")
+            projection = hc.input_mix_weight_down_block_inject
+        controls[key] = _CubeControl(stack, key, projection, method_type, library)
+    return controls
+
+
 class _Recorder:
     """One live request on one TP rank; only an explicit control changes a projection."""
 
@@ -187,6 +322,7 @@ class _Recorder:
         self.detailed = detailed
         self.padded = {}
         self.tree_calls = {}
+        self.cube = {}
         self.ple_layers = set()
         self.prompt = list(prompt)
         self.rank = rank
@@ -489,27 +625,31 @@ def _check_ple_history(records, chunk, layer):
 class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
-    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None):
+    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None, cube=None):
         from vllm.distributed import get_tp_group
 
         if getattr(self, "_prefill_hooks", None) is not None:
             raise RuntimeError("Prefill observer already installed")
         if tree is not None and not pad_qkvz:
             raise ValueError("Tree control requires the QKVZ padding baseline")
+        if cube is not None and (pad_qkvz or tree is not None or not 1 <= len(prompt) <= 16):
+            raise ValueError("Cube requires unpadded prefill without other controls")
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
         method = None
-        if pad_qkvz:
+        if pad_qkvz or cube is not None:
             from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
             method = AscendUnquantizedLinearMethod
-        recorder = _Recorder(prompt, self.rank, method, detailed=True)
+        recorder = _Recorder(prompt, self.rank, method if pad_qkvz else None, detailed=True)
         with recorder.attach(model, get_tp_group().device_communicator) as hooks:
             if recorder.ple_layers != {1}:
                 raise ValueError("Expected the Qwen4-35B-A3B PLE at layer 1")
             if tree is not None:
                 recorder.tree_calls = _install_tree(hooks, model.model.layers, method, tree)
+            if cube is not None:
+                recorder.cube = _install_cube(hooks, model.model.layers, method, cube)
             self._prefill_hooks = hooks.pop_all()
         self._prefill_recorder = recorder
 
@@ -520,6 +660,7 @@ class PrefillWorker:
         if destination is None:
             return
         current = recorder.collect(40)
+        cube = {name: site.verify(current, recorder.chunks) for name, site in recorder.cube.items()}
         reference = getattr(self, "_prefill_baseline", None)
         rows = compare(current, reference)
         if reference is None:
@@ -529,6 +670,8 @@ class PrefillWorker:
             report = {"rank": self.rank, "chunks": recorder.chunks, "rows": rows, "padded_qkvz": recorder.padded}
             if recorder.tree_calls:
                 report["tree_calls"] = recorder.tree_calls
+            if cube:
+                report["cube"] = cube
             json.dump(report, out, allow_nan=False)
 
     def check_frozen_projections(self, fixed_k=False):
@@ -593,7 +736,7 @@ def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     return result
 
 
-def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None):
+def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False):
     """Require the same observation sites on every rank before ordering differences."""
     reports = [json.loads((path / f"rank-{r}.json").read_text()) for r in range(tp)]
     chunks = reports[0]["chunks"]
@@ -606,6 +749,9 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None):
     if tree is not None and not pad_qkvz:
         raise ValueError("Tree control requires padded QKVZ")
     expected_tree = {} if tree is None else dict.fromkeys(_tree_sites(tree), chunks)
+    if cube and (tp != 8 or pad_qkvz or tree is not None or not chunks or min(chunks) < 1 or sum(chunks) > 16):
+        raise ValueError("Expected isolated TP8 Cube prefill")
+    cube_sources = {}
     first, shared, first_route = None, None, None
     first_set_change = None
     changes = reductions = 0
@@ -642,6 +788,22 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None):
             raise ValueError("Inconsistent QKVZ padding across ranks")
         if report.get("tree_calls", {}) != expected_tree:
             raise ValueError("Inconsistent tree projection coverage across ranks")
+        controls = report.get("cube", {})
+        if set(controls) != (_cube_sites() if cube else set()):
+            raise ValueError("Inconsistent Cube projection coverage across ranks")
+        for name, stats in controls.items():
+            if (
+                stats["calls"] != chunks
+                or stats["split"] != ([69] if name == "3.mlp" else [])
+                or len(stats["max_abs_to_fp64"]) != len(chunks)
+                or not all(0 <= x < float("inf") for x in stats["max_abs_to_fp64"])
+            ):
+                raise ValueError(f"Invalid Cube projection checks at {name}")
+            if (
+                name.endswith((".attn", ".mlp"))
+                and cube_sources.setdefault(name, stats["source"]) != stats["source"]
+            ):
+                raise ValueError(f"Inconsistent replicated Cube weights at {name}")
         rows = report["rows"]
         if not rows or any(("baseline_digest" in row) == baseline for row in rows):
             raise ValueError("Unexpected comparison mode")
@@ -675,6 +837,7 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None):
         "chunks": chunks,
         "padded_qkvz_layers": len(padded),
         **({"tree": tree, "tree_sites": len(expected_tree)} if tree else {}),
+        **({"cube_sites": len(_cube_sites())} if cube else {}),
         "reductions": reductions,
         "changed_sites": changes,
         "first": first,

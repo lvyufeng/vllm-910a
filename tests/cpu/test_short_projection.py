@@ -293,7 +293,8 @@ def test_short_probe_requires_removed_hooks_and_completed_baseline():
         ["--kv-cache-mib", "64"],
     ],
 )
-def test_short_probe_rejects_mixed_controls_before_startup(tmp_path, monkeypatch, capsys, extra):
+@pytest.mark.parametrize("control", ["--check-short-cube", "--cube-prefill"])
+def test_short_probe_rejects_mixed_controls_before_startup(tmp_path, monkeypatch, capsys, extra, control):
     config = tmp_path / "config.json"
     config.write_text(json.dumps({"architectures": ["Qwen4ExpForCausalLM"]}))
     trace = tmp_path / "unused"
@@ -308,7 +309,7 @@ def test_short_probe_rejects_mixed_controls_before_startup(tmp_path, monkeypatch
             "--real",
             "--trace-prefill",
             str(trace),
-            "--check-short-cube",
+            control,
             str(config),
             "--repeat",
             "2",
@@ -321,5 +322,5 @@ def test_short_probe_rejects_mixed_controls_before_startup(tmp_path, monkeypatch
     )
     with pytest.raises(SystemExit) as exc:
         driver.main()
-    assert exc.value.code == 2 and "--check-short-cube needs" in capsys.readouterr().err
+    assert exc.value.code == 2 and f"{control} needs" in capsys.readouterr().err
     assert not trace.exists()
