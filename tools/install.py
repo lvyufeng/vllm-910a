@@ -25,6 +25,7 @@ def copy_bundle(stage, runtime, cfg):
         "launch",
         "probe",
         "bench_completions_910a",
+        "probe_service_910a",
         "check_environment",
         "prepare_qwen4_text_config",
         "qwen4_trace",

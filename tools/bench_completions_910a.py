@@ -74,7 +74,7 @@ def _messages(response, stream):
 
 def receive(response, body, start):
     stream, prompt, count = body["stream"], body["prompt"], body["max_tokens"]
-    request_id = usage = None
+    request_id = usage = metrics = None
     finished = False
     tokens, chunks = [], []
     for obj, when in _messages(response, stream):
@@ -94,6 +94,7 @@ def receive(response, body, start):
         choices = obj.get("choices")
         if stream and choices == [] and finished:
             usage = obj.get("usage")
+            metrics = obj.get("metrics")
             if not isinstance(usage, dict):
                 raise ValueError("Missing terminal usage")
             continue
@@ -115,6 +116,7 @@ def receive(response, body, start):
             chunks.append([when - start, len(delta)])
         if not stream:
             usage = obj.get("usage")
+            metrics = obj.get("metrics")
         elif obj.get("usage") is not None:
             raise ValueError("Expected a separate final usage event")
     elapsed = time.perf_counter() - start
@@ -132,6 +134,11 @@ def receive(response, body, start):
     if not math.isfinite(elapsed) or elapsed <= 0:
         raise ValueError("Invalid wall time")
     result = dict(tokens=tokens, usage=expected, elapsed_s=elapsed, end_to_end_tps=count / elapsed)
+    if metrics is not None:
+        if not isinstance(metrics, dict):
+            raise ValueError("Invalid completion metrics")
+        if metrics.get("speculative_decoding") is not None:
+            result["speculative_decoding"] = metrics["speculative_decoding"]
     if stream:
         first_s, first_count = chunks[0]
         span = chunks[-1][0] - first_s
@@ -144,28 +151,39 @@ def receive(response, body, start):
     return result
 
 
-def one(port, body, timeout):
+def one(port, body, timeout, api_key=None):
     if type(port) is not int or not 20000 <= port <= 65535 or not 1 <= timeout <= 1200:
         raise ValueError("Specify a dedicated loopback port 20000..65535 and timeout of 1..1200 seconds")
     data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         start = time.perf_counter()
-        conn.request("POST", "/v1/completions", body=data, headers={"Content-Type": "application/json"})
+        conn.request("POST", "/v1/completions", body=data, headers=headers)
         with conn.getresponse() as response:
             expected = "text/event-stream" if body["stream"] else "application/json"
             if response.status != 200 or response.headers.get_content_type() != expected:
                 raise ValueError(f"Unexpected HTTP status or content type ({response.status}, expected {expected})")
-            return receive(response, body, start)
+            sizes = response.headers.get_all("Content-Length", [])
+            if sizes and (len(sizes) != 1 or not sizes[0].isdecimal() or "Transfer-Encoding" in response.headers):
+                raise ValueError("Ambiguous HTTP response length")
+            result = receive(response, body, start)
+            # HTTPResponse.read(amt) may return an otherwise valid JSON prefix
+            # at EOF without raising IncompleteRead on a short fixed-length body.
+            if sizes and response.length != 0:
+                raise ValueError("Truncated HTTP response")
+            return result
     finally:
         conn.close()
 
 
-def benchmark(port, body, warmups, repeats, timeout):
+def benchmark(port, body, warmups, repeats, timeout, *, api_key=None):
     if not 1 <= warmups <= 4 or not 2 <= repeats <= 20:
         raise ValueError("Use 1..4 full-length warmups and 2..20 measured requests")
-    warmup = [one(port, body, timeout) for _ in range(warmups)]
-    runs = [one(port, body, timeout) for _ in range(repeats)]
+    warmup = [one(port, body, timeout, api_key) for _ in range(warmups)]
+    runs = [one(port, body, timeout, api_key) for _ in range(repeats)]
     sequences = [r["tokens"] for r in runs]
     flip = next((i for i, ids in enumerate(zip(*sequences, strict=True)) if len(set(ids)) > 1), None)
     summary = dict(

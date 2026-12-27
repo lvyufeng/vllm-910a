@@ -38,7 +38,7 @@ def encode(events, stream=True):
 
 
 @contextmanager
-def server(status=200, change=False):
+def server(status=200, change=False, short=False):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -52,7 +52,7 @@ def server(status=200, change=False):
             data = encode(messages(stream, tokens), stream)
             self.send_response(status)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json")
-            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Length", str(len(data) + int(short)))
             self.end_headers()
             self.wfile.write(data)
 
@@ -235,3 +235,10 @@ def test_old_or_invalid_port_rejected_before_network(monkeypatch, port):
     monkeypatch.setattr(bench.http.client, "HTTPConnection", lambda *a, **k: pytest.fail("no connections"))
     with pytest.raises(ValueError, match="dedicated"):
         bench.one(port, bench.request_body(PROMPT, 4, False), 1)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_truncated_http_rejected_even_if_json_and_done_are_present(stream):
+    with server(short=True) as (port, requests), pytest.raises(ValueError, match="Truncated"):
+        bench.one(port, bench.request_body(PROMPT, 4, stream), 3)
+    assert len(requests) == 1
