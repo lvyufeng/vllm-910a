@@ -17,6 +17,22 @@ else:
 
 _PLE_ROWS = ("input", "embedding", "kv_input", "kv", "gate", "conv_input", "output")
 _GDN_LAYERS = {str(i) for i in range(40) if i % 4 != 3}
+_HC_ROWS = tuple(
+    f"hc.{branch}.{field}"
+    for branch in ("attn", "mlp")
+    for field in ("norm", "down", "inject", "activated", "gate")
+)
+_MOE_ROWS = (
+    "shared.gate_up",
+    "shared.activated",
+    "shared.down",
+    "shared.gate",
+    "shared.local",
+    "merge.shared",
+    "merge.routed",
+    "merge.local",
+    "merge.output",
+)
 
 
 def _digest(tensor):
@@ -95,8 +111,9 @@ def _pad_projection(stack, projection, method_type, sizes):
 class _Recorder:
     """One live request on one TP rank; only an explicit control changes a projection."""
 
-    def __init__(self, prompt, rank, pad_method=None):
+    def __init__(self, prompt, rank, pad_method=None, *, detailed=False):
         self.pad_method = pad_method
+        self.detailed = detailed
         self.padded = {}
         self.ple_layers = set()
         self.prompt = list(prompt)
@@ -153,7 +170,11 @@ class _Recorder:
                 raise ValueError("Expected one unpadded non-speculative PLE request")
             initial = metadata.has_initial_states_p if metadata.num_prefills else metadata.has_initial_states_d
             slot = int(metadata.state_indices_tensor[0].item())
-            if not 0 < slot < len(conv_state) or initial is None or bool(initial[0].item()) != (len(self.chunks) > 1):
+            if (
+                not 0 < slot < len(conv_state)
+                or initial is None
+                or bool(initial[0].item()) != (len(self.chunks) > 1)
+            ):
                 raise ValueError("Unexpected PLE slot or initial history")
             self._save(tag + "gate", residual)
             self._save(tag + "conv_input", inputs)
@@ -172,6 +193,53 @@ class _Recorder:
             return result
 
         _override(stack, ple, "_short_conv_dilated_dispatch", observed)
+
+    def _observe_hc(self, stack, hc, tag):
+        # The merged projection includes unused alignment lanes. Only trace
+        # the two slices actually consumed by SiLU and the next combine.
+        down = hc.input_mix_weight_down_block_inject
+        up = hc.input_mix_weight_up
+
+        def split(_module, args, result):
+            self._save(tag + "norm", args[0])
+            low, injection, _ = result.split([hc.hc_lowrank, hc.hc_count, hc.pad_size], -1)
+            self._save(tag + "down", low)
+            self._save(tag + "inject", injection)
+
+        def expand(_module, args, result):
+            self._save(tag + "activated", args[0])
+            self._save(tag + "gate", result)
+
+        stack.enter_context(down.register_forward_hook(split))
+        stack.enter_context(up.register_forward_hook(expand))
+
+    def _observe_merge(self, stack, runner, tag):
+        # FusedMoEFactory returns the runner itself. Its final custom op may
+        # mutate states in place without calling device_communicator.all_reduce.
+        shared = runner._maybe_reduce_shared_expert_output
+        combine = runner._maybe_fused_muls_add
+        reduce = runner._maybe_reduce_final_output
+
+        def observe_shared(shared_output, *args, **kwargs):
+            if shared_output is None:
+                raise ValueError("Need a separate shared expert for the FP16 trace")
+            self._save(tag + "shared.local", shared_output)
+            return shared(shared_output, *args, **kwargs)
+
+        def observe_combine(shared_output, fused_output, **kwargs):
+            self._save(tag + "merge.shared", shared_output)
+            self._save(tag + "merge.routed", fused_output)
+            return combine(shared_output, fused_output, **kwargs)
+
+        def observe_reduce(states, *args, **kwargs):
+            self._save(tag + "merge.local", states)
+            result = reduce(states, *args, **kwargs)
+            self._save(tag + "merge.output", result)
+            return result
+
+        _override(stack, runner, "_maybe_reduce_shared_expert_output", observe_shared)
+        _override(stack, runner, "_maybe_fused_muls_add", observe_combine)
+        _override(stack, runner, "_maybe_reduce_final_output", observe_reduce)
 
     def _layer(self, stack, i, block):
         tag = f"layer.{i}."
@@ -230,6 +298,15 @@ class _Recorder:
         post(attn, "attn.output")
         pre(block.mlp, "mlp.input")
         post(block.mlp, "mlp.output")
+        if self.detailed:
+            for branch in ("attn", "mlp"):
+                self._observe_hc(stack, getattr(block, f"{branch}_hyper_connection"), tag + f"hc.{branch}.")
+            expert = block.mlp.shared_expert
+            post(expert.gate_up_proj, "shared.gate_up")
+            pre(expert.down_proj, "shared.activated")
+            post(expert.down_proj, "shared.down")
+            post(block.mlp.shared_expert_gate, "shared.gate")
+            self._observe_merge(stack, block.mlp.experts, tag)
         owner = _dispatch_owner(block.mlp)
         if owner is None:
             raise ValueError(f"No routed expert dispatcher in layer {i}")
@@ -294,6 +371,8 @@ class _Recorder:
             for i in range(layers):
                 for field in (
                     *(f"ple.{name}" for name in _PLE_ROWS if i in self.ple_layers),
+                    *(_HC_ROWS if self.detailed else ()),
+                    *(_MOE_ROWS if self.detailed else ()),
                     "attn.input",
                     *self.projections[i],
                     "attn.core",
@@ -348,7 +427,7 @@ class PrefillWorker:
             from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
             method = AscendUnquantizedLinearMethod
-        recorder = _Recorder(prompt, self.rank, method)
+        recorder = _Recorder(prompt, self.rank, method, detailed=True)
         with recorder.attach(model, get_tp_group().device_communicator) as hooks:
             if recorder.ple_layers != {1}:
                 raise ValueError("Expected the Qwen4-35B-A3B PLE at layer 1")
@@ -395,6 +474,9 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
         *(f".ple.{name}" for name in _PLE_ROWS),
         ".ple.state_in",
         ".ple.state_out",
+        *(f".{name}" for name in _HC_ROWS),
+        ".shared.gate",
+        ".merge.output",
         ".attn.input",
         ".attn.output",
         ".mlp.input",
