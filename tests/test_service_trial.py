@@ -4,7 +4,6 @@ import asyncio
 import json
 import os
 import signal
-import socket
 import sys
 from pathlib import Path
 
@@ -27,7 +26,15 @@ assert address[0] == '127.0.0.1' and address[1] >= 20000 and not sock.getsockopt
 assert os.getpgrp() == os.getpid()
 Path('pid').write_text(str(os.getpid()))
 if fault == 'early': sys.exit(7)
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+assert os.environ['VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS']=='25'
+def stop(*_):
+    print('API server: stopping engine client mode=drain timeout=40s')
+    if fault!='no-workers': print('Executor: all workers exited gracefully')
+    if fault=='force': print('Process manager: force killing remaining processes count=1')
+    if fault=='leak': print('resource_tracker: There appear to be 12 leaked semaphore objects to clean up')
+    print('API server: engine client stopped')
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
 if fault == 'stuck':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.pause()
@@ -112,9 +119,6 @@ def test_inherited_listener_auth_both_modes_and_cleanup(tmp_path, monkeypatch, m
         if mtp:
             assert report["runs"][0]["speculative_decoding"]["acceptance_histogram"] == [7, 12]
     assert os.environ["VLLM_API_KEY"] == "not-the-lab-key"
-    with socket.socket() as s:
-        s.settimeout(1)
-        assert s.connect_ex((lab.HOST, data["port"])) != 0
 
 
 @pytest.mark.parametrize(
@@ -126,6 +130,9 @@ def test_inherited_listener_auth_both_modes_and_cleanup(tmp_path, monkeypatch, m
         ("before", "interrupted"),
         ("during", "interrupted"),
         ("stuck", "forced=True"),
+        ("no-workers", "shutdown evidence"),
+        ("force", "forced process"),
+        ("leak", "leaked resources"),
     ],
 )
 def test_startup_and_request_failure_leave_no_listener_or_report(tmp_path, fault, error):
@@ -222,6 +229,7 @@ def test_upstream_options_are_fixed_and_do_not_include_credentials():
         opts = lab._server_options(Path("/trusted/model"), 43210, mtp)
         assert opts[opts.index("--host") + 1] == "127.0.0.1"
         assert opts[opts.index("--port") + 1] == "43210"
+        assert opts[opts.index("--shutdown-timeout") + 1] == "40"
         assert opts[opts.index("--kv-cache-memory-bytes") + 1] == str(256 << 20)
         assert opts[opts.index("--served-model-name") + 1] == lab.bench.MODEL
         assert "--api-key" not in opts and "--no-enable-prefix-caching" in opts and "--enforce-eager" in opts

@@ -22,6 +22,7 @@ else:
 HOST = "127.0.0.1"
 PROMPT = [760, 6511, 314, 9338, 369]
 DEVICES = "0,1,2,3,4,5,6,7"
+DRAIN_SECONDS = 40
 
 
 class LabRoutes:
@@ -77,6 +78,8 @@ def _server_options(model, port, mtp):
         "--enable-prompt-tokens-details",
         "--generation-config",
         "vllm",
+        "--shutdown-timeout",
+        str(DRAIN_SECONDS),
         "--disable-fastapi-docs",
         "--middleware",
         "probe_service_910a.LabRoutes",
@@ -139,6 +142,7 @@ def _worker(args):
             or opts.tensor_parallel_size != 8
             or not opts.enforce_eager
             or opts.kv_cache_memory_bytes != 256 << 20
+            or opts.shutdown_timeout != DRAIN_SECONDS
         ):
             raise ValueError("Unexpected upstream server configuration")
         opts.api_key = [secret]
@@ -229,6 +233,29 @@ def _stop(child, grace):
         raise RuntimeError(f"Lab server exit code {code}, forced={forced}")
 
 
+def _check_shutdown(path):
+    # With v0.35's default timeout=0 a successful HTTP process exit can
+    # conceal an immediate force-kill of EngineCore and every TP worker.
+    markers = (
+        f"API server: stopping engine client mode=drain timeout={DRAIN_SECONDS}s",
+        "Executor: all workers exited gracefully",
+        "API server: engine client stopped",
+    )
+    seen = [0] * len(markers)
+    with path.open(encoding="utf-8", errors="replace") as log:
+        for line in log:
+            if any(
+                term in line
+                for term in ("force killing", "sending SIGKILL", "leaked semaphore", "leaked shared_memory")
+            ):
+                raise RuntimeError("Lab shutdown forced process cleanup or leaked resources")
+            for i, marker in enumerate(markers):
+                if marker in line:
+                    seen[i] += 1
+    if seen != [1, 1, 1]:
+        raise RuntimeError(f"Missing or ambiguous TP8 shutdown evidence: {seen}")
+
+
 def _command(model, fd, mtp):
     return [
         sys.executable,
@@ -257,6 +284,8 @@ def _trial(model, work, mtp, *, deadline=1150, grace=60, command=_command):
         VLLM_NO_USAGE_STATS="1",
         VLLM_HOST_IP=HOST,
         VLLM_WORKER_MULTIPROC_METHOD="spawn",
+        VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS="25",
+        VLLM_LOGGING_LEVEL="INFO",
         HF_HUB_OFFLINE="1",
         TRANSFORMERS_OFFLINE="1",
         VLLM_DEBUG_LOG_API_SERVER_RESPONSE="0",
@@ -330,6 +359,7 @@ def _trial(model, work, mtp, *, deadline=1150, grace=60, command=_command):
             finally:
                 for sig, handler in handlers.items():
                     signal.signal(sig, handler)
+    _check_shutdown(work / "server.log")
     sequences = [tuple(row["tokens"]) for r in measurements.values() for row in r["runs"]]
     result = dict(mtp=mtp, port=port, ready_s=ready, variants=len(set(sequences)), measurements=measurements)
     text = json.dumps(result, indent=2, allow_nan=False)
