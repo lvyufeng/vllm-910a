@@ -64,6 +64,20 @@ profiles=experimental/8x910a/qwen4-35b-a3b/fp16
 
 启动器必须显式选择 `--real` 或 `--dummy`。两种模式均会使用本地模型配置和 tokenizer，启用了 `trust_remote_code`。`--init-only` 只构造引擎。`--trace` 只用于非投机、整段、真权重请求，指定新的 `.safetensors` 文件，记录首个请求的 rank 0 路由和 logits；同步开销会影响执行，不能据此测速。
 
+排查重复请求和投机分叉时可改用 `--trace-steps 新目录`。两种配置均支持，每个请求保存一份目标模型得分和逐步核验记录。下例只比较两侧消费相同历史的预测，包含首次分叉那一步，不比较后续不同条件的得分：
+
+```bash
+for mode in ar mtp1; do
+  ./launcher.sh --profile "$profiles/$mode.env" --model "$model" --real \
+    --prompt-ids 760 6511 314 9338 369 --repeat 3 --interleave-ids 96328 102357 96878 \
+    --trace-steps "results/$mode"
+done
+"$PYTHON" tools/compare_qwen4_logits.py --shared-prefix \
+  results/ar/run-001.safetensors results/mtp1/run-001.safetensors --json results/compare.json
+```
+
+比较发现 top-1 不同会在写出报告后以非零状态退出。逐步记录只校验输入、采样决策、历史长度和递归状态的恢复计数，不能证明所有缓存内容一致。
+
 ## 开发与容器
 
 在独立的 CPU 测试环境中安装 `torch`、`numpy`、`pytest`、`safetensors`，运行 `./tools/check-release.sh`；完成组装后运行 `./tools/check-release.sh --assembled`。该检查不会调用 NPU。性能、数值、回滚、PD 是独立的设备验收项。
