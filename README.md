@@ -9,11 +9,11 @@
 | 入口 | 范围 | 状态 |
 |---|---|---|
 | [AR](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/ar.env) | TP8、FP16、eager、单请求、总长 ≤128、无前缀缓存 | 真实权重短请求可运行；重复分数、专家选择有差异 |
-| [MTP](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env) | 同上，目标与草稿贪心、标准拒绝、k=1 | 能统计接受和拒绝，不代表逐步状态已对齐 |
+| [MTP](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env) | 同上，目标与草稿贪心、标准拒绝、k=1 | [四组实测](docs/validation.md#ts-87-四组实测未通过)的恢复计数吻合，但 8 对同预算 AR 与 k=1 中有 4 对输出分叉 |
 | [PD 交接诊断](docs/pd.md) | TP4→TP4，单机串行或双端同驻，V1 混合缓存、私有文件 | 短样本逐字节回读及 8 个输出 ID 对齐，旧目录拒绝及超时退出已测；不是网络传输或常驻服务 |
 | [INT8 输出头](docs/int8-head.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数 | 同输入有翻转；[单开或与专家联合均未加速](docs/validation.md#tp8-eager-32-token-离线测速) |
 | [路由专家 W8A8](docs/int8-moe.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数及共享专家 | 40 层同路由对照通过；[32 token 暖机吞吐低于 FP16](docs/validation.md#tp8-eager-32-token-离线测速) |
-| [图接口诊断](docs/graph.md) | TP8 第 0 层路由专家及 GDN 递推 | 专家 192 次分卡对照通过；首层 GDN 用真实状态副本核对了物理槽复用和 k=1 拒绝恢复。原生捕获失败，未启用整模图 |
+| [图接口诊断](docs/graph.md) | TP8 第 0 层路由专家、GDN 递推副本及单卡卷积页池 | 专家 192 次、独立页池三流卷积 13 步对照通过；首层状态副本核对了槽复用和 k=1 恢复。未启用整模图 |
 | 长上下文 | 尚无新版整模验收 | 旧栈性能不可套用 |
 
 详见[真机记录](docs/validation.md)、[迁移验收与回退](docs/migration.md)及[版本记录](CHANGELOG.md)。[隔离服务对拍](docs/service.md)包含独立客户端及需要显式启动的新版回环验证器，均已通过本机模拟测试；尚无同协议的两版服务实测。
