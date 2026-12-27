@@ -168,6 +168,7 @@ def compare(reference, actual, top_k=5, tie_tolerance=0.0):
             "top_k_overlap": len(set(src) & set(dst)),
             "top_k_same_order": src == dst,
             "reference_margin": float(top_a.values[i, 0] - top_a.values[i, 1]),
+            "actual_margin": float(top_b.values[i, 0] - top_b.values[i, 1]),
             "reference_token_logprob_delta": float(log_b[i, picked] - log_a[i, picked]),
             "logit_cosine": float(F.cosine_similarity(a[i], b[i], dim=0)),
             "centered_cosine": float(F.cosine_similarity(a[i] - a[i].mean(), b[i] - b[i].mean(), dim=0)),
@@ -188,11 +189,50 @@ def compare(reference, actual, top_k=5, tie_tolerance=0.0):
     }
 
 
+def compare_shared_prefix(reference, actual, top_k=5):
+    """Compare free-running target scores, including but not past the first flip."""
+    n = int(reference["prompt_length"])
+    for run in (reference, actual):
+        inputs, tokens, logits = run["input_ids"], run["tokens"], run["logits"]
+        if int(run["prompt_length"]) != n or not torch.equal(reference["input_ids"][:n], inputs[:n]):
+            raise ValueError("Different prompts; no comparable target rows")
+        if n < 1 or tokens.ndim != 1 or not tokens.numel() or inputs.shape != (n + len(tokens) - 1,):
+            raise ValueError("Invalid prompt, history or token count")
+        if logits.ndim != 2 or len(logits) != len(tokens):
+            raise ValueError("Expected one target score row per token")
+        if not torch.equal(inputs[n:], tokens[:-1]):
+            raise ValueError("--shared-prefix requires free-running histories; use exact mode for forced replay")
+    lengths = [len(run["tokens"]) for run in (reference, actual)]
+    limit = min(lengths)
+    diff = (reference["tokens"][:limit] != actual["tokens"][:limit]).nonzero().flatten()
+    count = int(diff[0]) + 1 if diff.numel() else limit
+
+    def visible(run):
+        return {
+            "prompt_length": run["prompt_length"],
+            "input_ids": run["input_ids"][: n + count - 1],
+            "tokens": run["tokens"][:count],
+            "logits": run["logits"][:count],
+        }
+
+    report = compare(visible(reference), visible(actual), top_k)
+    report["shared_prefix"] = {
+        "reference_steps": lengths[0],
+        "actual_steps": lengths[1],
+        "compared_steps": count,
+        "first_different_token_index": count - 1 if diff.numel() else None,
+    }
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
     parser.add_argument("actual", type=Path)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument(
+        "--shared-prefix", action="store_true", help="Compare only logits through the first differing prediction"
+    )
     parser.add_argument(
         "--tie-tolerance", type=float, default=0.0, help="Threshold gap at or below which routing is tied"
     )
@@ -200,7 +240,13 @@ def main():
     args = parser.parse_args()
     from safetensors.torch import load_file
 
-    report = compare(load_file(args.reference), load_file(args.actual), args.top_k, args.tie_tolerance)
+    reference, actual = load_file(args.reference), load_file(args.actual)
+    if args.shared_prefix:
+        if args.tie_tolerance:
+            parser.error("--shared-prefix compares scores, not expert routes")
+        report = compare_shared_prefix(reference, actual, args.top_k)
+    else:
+        report = compare(reference, actual, args.top_k, args.tie_tolerance)
     print(json.dumps({key: val for key, val in report.items() if key != "layer_cosine"}, indent=2, allow_nan=False))
     if args.json:
         with args.json.open("x") as f:

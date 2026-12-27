@@ -143,7 +143,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--prompt-ids", type=_uint, nargs="+", action=_Once)
     parser.add_argument("--repeat", type=lambda value: _uint(value, 1), action=_Once)
     parser.add_argument("--interleave-ids", type=_uint, nargs="+", action=_Once)
-    parser.add_argument("--trace", type=_nonempty, action=_Once)
+    traces = parser.add_mutually_exclusive_group()
+    traces.add_argument("--trace", type=_nonempty, action=_Once)
+    traces.add_argument(
+        "--trace-steps", type=_nonempty, action=_Once, help="New directory for AR/k=1 target scores and decisions"
+    )
     parser.add_argument("--max-tokens", type=lambda value: _uint(value, 1), action=_Once)
     return parser
 
@@ -161,6 +165,8 @@ def compose_config(args: argparse.Namespace) -> dict[str, object]:
         raise LauncherError("prompt plus max_tokens exceeds MAX_MODEL_LEN")
     if interleave_ids is not None and (repeat < 2 or interleave_ids == prompt_ids or args.init_only):
         raise LauncherError("--interleave-ids requires --repeat >= 2, a distinct prompt and no --init-only")
+    if args.trace_steps and (args.dummy or args.init_only):
+        raise LauncherError("--trace-steps requires --real generation")
     if args.trace is not None:
         if not args.trace.endswith(".safetensors") or args.dummy or args.init_only:
             raise LauncherError("--trace requires --real, no --init-only and a .safetensors path")
@@ -188,6 +194,7 @@ def compose_config(args: argparse.Namespace) -> dict[str, object]:
         "--repeat": None if args.repeat is None else [str(repeat)],
         "--interleave-ids": None if interleave_ids is None else list(map(str, interleave_ids)),
         "--trace": None if trace is None else [trace],
+        "--trace-steps": [os.path.abspath(args.trace_steps)] if args.trace_steps else None,
         "--init-only": [] if args.init_only else None,
     }
     for flag, values in optional.items():

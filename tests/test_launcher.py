@@ -225,3 +225,13 @@ def test_print_config_does_not_import_torch(tmp_path):
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("profile", [AR, MTP])
+def test_step_trace_is_exclusive_and_explicit(profile, tmp_path):
+    dest = tmp_path / "new trace"
+    common = ["--print-config", "--profile", profile, "--model", "/tmp/qwen4", "--trace-steps", str(dest)]
+    args = command_args(config_fields(run_launcher(*common, "--real")))
+    assert args[args.index("--trace-steps") + 1] == str(dest) and not dest.exists()
+    for extra in (["--dummy"], ["--real", "--init-only"], ["--real", "--trace", "other.safetensors"]):
+        assert run_launcher(*common, *extra).returncode != 0

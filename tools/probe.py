@@ -65,7 +65,9 @@ def main():
     parser.add_argument("--real", action="store_true", help="Load checkpoint weights instead of dummy weights")
     parser.add_argument("--init-only", action="store_true")
     parser.add_argument("--mtp", action="store_true", help="Enable vLLM's greedy k=1 MTP and check draft counters")
-    parser.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
+    traces = parser.add_mutually_exclusive_group()
+    traces.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
+    traces.add_argument("--trace-steps", type=Path, help="New directory for per-request AR or k=1 target decisions")
     parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument(
@@ -92,7 +94,16 @@ def main():
         parser.error("--kv-cache-mib must be positive")
     if args.mtp and (args.trace or args.max_tokens < 2 or args.max_num_batched_tokens < 2):
         parser.error("--mtp requires at least two tokens, two batch slots and no --trace")
+    extension = None
+    if args.trace_steps:
+        if args.init_only or not args.real:
+            parser.error("--trace-steps requires --real generation")
+        args.trace_steps = args.trace_steps.absolute()
+        if args.trace_steps.exists() or args.trace_steps.is_symlink():
+            parser.error("--trace-steps requires a new directory")
+        extension = "qwen4_steps.StepWorker"
     if args.trace:
+        extension = "qwen4_trace.ProbeWorker"
         if args.init_only or not args.real or len(args.prompt_ids) > args.max_num_batched_tokens:
             parser.error("--trace requires --real and one unchunked prompt")
         args.trace = args.trace.absolute()
@@ -108,6 +119,8 @@ def main():
     check()
     import vllm
 
+    if args.trace_steps:
+        args.trace_steps.mkdir(mode=0o700, parents=True)
     load_format = "safetensors" if args.real else "dummy"
     spec_config = {"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True} if args.mtp else None
     engine = vllm.LLM(
@@ -125,7 +138,7 @@ def main():
         enable_prefix_caching=False,
         speculative_config=spec_config,
         disable_log_stats=not args.mtp,
-        **({"worker_extension_cls": "qwen4_trace.ProbeWorker"} if args.trace else {}),
+        **({"worker_extension_cls": extension} if extension else {}),
     )
     print(f"LLM_CREATED weights={load_format}", flush=True)
     if args.init_only:
@@ -137,12 +150,26 @@ def main():
             before = mtp_counters(engine.get_metrics())
         if args.trace and iteration == 0:
             engine.collective_rpc("start_qwen4_trace")
-        start = time.perf_counter()
-        result = engine.generate([{"prompt_token_ids": prompt}], params, use_tqdm=False)
-        elapsed = time.perf_counter() - start
-        tokens = check_output(result[0].outputs[0], args.max_tokens, args.logprobs)
-        if args.mtp:
-            print("MTP_STATS", json.dumps(mtp_delta(before, mtp_counters(engine.get_metrics()))), flush=True)
+        if args.trace_steps:
+            engine.collective_rpc("start_qwen4_steps")
+        finish_args = ()
+        try:
+            start = time.perf_counter()
+            result = engine.generate([{"prompt_token_ids": prompt}], params, use_tqdm=False)
+            elapsed = time.perf_counter() - start
+            tokens = check_output(result[0].outputs[0], args.max_tokens, args.logprobs)
+            metrics = None
+            if args.mtp:
+                metrics = mtp_delta(before, mtp_counters(engine.get_metrics()))
+                print("MTP_STATS", json.dumps(metrics), flush=True)
+            if args.trace_steps:
+                path = args.trace_steps / f"run-{iteration + 1:03d}.safetensors"
+                finish_args = (str(path), prompt, tokens, metrics)
+        finally:
+            if args.trace_steps:
+                engine.collective_rpc("finish_qwen4_steps", args=finish_args)
+        if args.trace_steps:
+            print(f"STEPS_WRITTEN {path}", flush=True)
         if args.trace and iteration == 0:
             engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))
             print(f"TRACE_WRITTEN {args.trace}", flush=True)

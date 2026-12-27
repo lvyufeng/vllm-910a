@@ -1,0 +1,181 @@
+"""Single-request rank-zero observer for eager AR and greedy k=1 verification.
+
+Observe only the target runner's sample window, not the draft LM head. A
+rejected draft's second row is diagnostic, never part of the emitted sequence.
+This intentionally synchronizes the device and must not be used for timing.
+"""
+
+import json
+from contextlib import ExitStack
+from pathlib import Path
+
+import torch
+
+
+def _state(runner, idx):
+    state = runner.req_states
+    return {
+        "computed": int(state.num_computed_tokens.gpu[idx]),
+        "total": int(state.total_len.gpu[idx]),
+        "resume": int(runner.model_state.num_accepted_tokens_gpu[idx]),
+    }
+
+
+def _observe_sample(runner, batch, fn, args, kwargs):
+    if batch.num_reqs != 1 or batch.num_draft_tokens not in (0, 1):
+        raise ValueError("Step tracing requires a single request and at most one draft")
+    idx = int(batch.idx_mapping[0])
+    if idx < 0:
+        raise ValueError("Cannot trace a masked request")
+    size = int(batch.num_tokens)
+    event = {
+        "slot": idx,
+        "ids": batch.input_ids[:size].tolist(),
+        "positions": batch.positions[:size].tolist(),
+        "indices": batch.logits_indices.tolist(),
+        "drafts": int(batch.num_draft_tokens),
+        "before": _state(runner, idx),
+    }
+    captured = []
+
+    def logits_hook(_module, _args, logits):
+        captured.append(logits.detach().to(device="cpu", dtype=torch.float32, copy=True))
+
+    # Prefill and a no-draft tail go through the normal sampler. Both samplers
+    # return the worker's real counts, before the scheduler's output length trim.
+    with runner.get_model().logits_processor.register_forward_hook(logits_hook):
+        result = fn(*args, **kwargs)
+    if len(captured) != 1:
+        raise ValueError(f"Expected one target logits projection, got {len(captured)}")
+    output, sampled, rejected = result
+    count = int(sampled[0])
+    if not 0 <= count <= output.sampled_token_ids.shape[1]:
+        raise ValueError(f"Invalid sampled count {count}")
+    event.update(sampled=output.sampled_token_ids[0, :count].tolist(), rejected=int(rejected[0]))
+    return result, (event, captured[0])
+
+
+def checked_trace(records, prompt, tokens, metrics=None):
+    """Reconstruct committed score rows from actual query spans and sampler counts."""
+    prompt, tokens = list(prompt), list(tokens)
+    if not prompt or not tokens:
+        raise ValueError("Empty prompt or generation")
+    events, scores, consumed, generated = [], [], [], []
+    resume = 1
+    verified = accepted = 0
+    for i, (event, logits) in enumerate(records):
+        if len(generated) >= len(tokens):
+            # Asynchronous scheduling may run ahead of the length stop. Do not
+            # report such trailing worker calls as scheduler-verified drafts.
+            break
+        ids, drafted = event["ids"], event["drafts"]
+        sampled, rejected = event["sampled"], event["rejected"]
+        start = len(consumed)
+        end = start + len(ids)
+        before = {"computed": start, "total": len(prompt) + len(generated), "resume": resume}
+        if event["before"] != before or event["positions"] != list(range(start, end)):
+            raise ValueError(f"Step {i}: stale position, history length or resume count: {event}")
+        if not ids or drafted not in (0, 1) or rejected not in (0, 1) or rejected > drafted:
+            raise ValueError(f"Step {i}: invalid query or rejection count: {event}")
+        if start < len(prompt):
+            if drafted or ids != prompt[start:end]:
+                raise ValueError(f"Step {i}: unexpected prefill history: {event}")
+        elif len(ids) != 1 + drafted or not generated or ids[0] != generated[-1]:
+            raise ValueError(f"Step {i}: unexpected decode history: {event}")
+        partial = end < len(prompt)
+        rows = len(event["indices"])
+        if (rows != 1 + drafted and not (partial and rows == 0)) or event["indices"] != list(
+            range(len(ids) - rows, len(ids))
+        ):
+            raise ValueError(f"Step {i}: unexpected target row indices: {event}")
+        if logits.ndim != 2 or len(logits) != rows or not torch.isfinite(logits).all():
+            raise ValueError(f"Step {i}: non-finite or incorrectly shaped target logits")
+        top = logits.argmax(-1).tolist()
+        expected = [] if partial else top[: rows - rejected]
+        if (drafted and rejected != int(ids[1] != top[0])) or sampled != expected:
+            raise ValueError(f"Step {i}: verifier disagrees with greedy target {top}: {event}")
+        verified += drafted
+        accepted += drafted - rejected
+        consumed.extend(ids[: len(ids) - rejected])
+        visible = min(len(sampled), len(tokens) - len(generated))
+        generated.extend(sampled)
+        resume = max(1, len(sampled))
+        after = {"computed": len(consumed), "total": len(prompt) + len(generated), "resume": resume}
+        if event.get("after") != after:
+            raise ValueError(f"Step {i}: post-update state mismatch; expected {after}, got {event}")
+        decision = ("reject" if rejected else "accept") if drafted else ("chunk" if partial else "target")
+        best = logits.topk(min(5, logits.shape[1]), dim=-1)
+        events.append(
+            dict(
+                event,
+                decision=decision,
+                visible=visible,
+                top_ids=best.indices.tolist(),
+                top_logits=best.values.tolist(),
+            )
+        )
+        if visible:
+            scores.append(logits[:visible])
+    if generated[: len(tokens)] != tokens or consumed != prompt + generated[:-1]:
+        raise ValueError("Worker token history disagrees with the visible completion")
+    if metrics is not None and (verified, accepted) != (metrics["verified_tokens"], metrics["accepted_tokens"]):
+        raise ValueError(f"Observed {accepted}/{verified} accepted drafts; scheduler reported {metrics}")
+    report = {"steps": events, "extra_worker_steps": len(records) - len(events), "metrics": metrics}
+    tensors = {
+        "input_ids": torch.tensor(consumed[: len(prompt) + len(tokens) - 1], device="cpu"),
+        "prompt_length": torch.tensor(len(prompt), device="cpu"),
+        "tokens": torch.tensor(tokens, device="cpu"),
+        "logits": torch.cat(scores),
+    }
+    return report, tensors
+
+
+class StepWorker:
+    """vLLM worker extension. Instance overrides last only for one generate()."""
+
+    def start_qwen4_steps(self):
+        if self.rank != 0:
+            return
+        if getattr(self, "_step_hooks", None) is not None:
+            raise RuntimeError("Step observer already active")
+        runner = self.model_runner
+        original, post = runner.sample, runner.postprocess_sampled
+        records = self._step_records = []
+
+        def sample(*args, **kwargs):
+            batch = args[1] if len(args) > 1 else kwargs["input_batch"]
+            result, record = _observe_sample(runner, batch, original, args, kwargs)
+            records.append(record)
+            return result
+
+        def update(*args, **kwargs):
+            result = post(*args, **kwargs)
+            event, _ = records[-1]
+            event["after"] = _state(runner, event["slot"])
+            return result
+
+        with ExitStack() as stack:
+            for name, fn in (("sample", sample), ("postprocess_sampled", update)):
+                if name in vars(runner):
+                    stack.callback(setattr, runner, name, vars(runner)[name])
+                else:
+                    stack.callback(delattr, runner, name)
+                setattr(runner, name, fn)
+            self._step_hooks = stack.pop_all()
+
+    def finish_qwen4_steps(self, destination=None, prompt=None, tokens=None, metrics=None):
+        if self.rank != 0 or getattr(self, "_step_hooks", None) is None:
+            return
+        self._step_hooks.close()
+        self._step_hooks = None
+        records, self._step_records = self._step_records, []
+        if destination is None:
+            return
+        from safetensors.torch import save
+
+        report, tensors = checked_trace(records, prompt, tokens, metrics)
+        path = Path(destination)
+        with path.with_suffix(".json").open("x") as f:
+            json.dump(report, f, indent=2, allow_nan=False)
+        with path.open("xb") as f:
+            f.write(save(tensors))
