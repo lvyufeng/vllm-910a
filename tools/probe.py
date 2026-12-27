@@ -240,6 +240,11 @@ def main():
     parser.add_argument(
         "--check-fixed-k", action="store_true", help="Also compare an explicit FP32 tree with --check-projections"
     )
+    parser.add_argument(
+        "--tree-prefill",
+        choices=("shared", "shared-hc"),
+        help="Diagnostic only: replace selected GEMMs in layers 0..2 during padded TP8 prefill",
+    )
     parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument(
@@ -315,6 +320,19 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.tree_prefill is not None and (
+        not args.trace_prefill
+        or not args.pad_qkvz
+        or args.check_projections
+        or args.interleave_ids
+        or args.kv_cache_mib != 256
+        or not 2 <= args.repeat <= 4
+        or not 1 <= args.max_num_batched_tokens <= 16
+    ):
+        parser.error(
+            "--tree-prefill requires --trace-prefill --pad-qkvz, KV 256 MiB, 2..4 repeats, "
+            "1..16 batch slots, no interleaving or frozen projections"
+        )
     if args.check_fixed_k and not args.check_projections:
         parser.error("--check-fixed-k requires --check-projections")
     if args.check_projections and (not args.trace_prefill or args.tp_size != 8):
@@ -448,7 +466,7 @@ def main():
             engine.collective_rpc("start_qwen4_steps", args=(args.pair_head, args.verify_ri_gdn))
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
         if observe_prefill:
-            engine.collective_rpc("start_qwen4_prefill", args=(prompt, args.pad_qkvz))
+            engine.collective_rpc("start_qwen4_prefill", args=(prompt, args.pad_qkvz, args.tree_prefill))
         finish_args = ()
         try:
             start = time.perf_counter()
@@ -481,7 +499,9 @@ def main():
             if observe_prefill:
                 engine.collective_rpc("finish_qwen4_prefill", args=finish_args)
         if observe_prefill:
-            summary = summarize_ranks(path, args.tp_size, baseline=iteration == 0, pad_qkvz=args.pad_qkvz)
+            summary = summarize_ranks(
+                path, args.tp_size, baseline=iteration == 0, pad_qkvz=args.pad_qkvz, tree=args.tree_prefill
+            )
             print("PREFILL_DIFF", json.dumps(summary, allow_nan=False), flush=True)
         if args.trace_steps:
             print(f"STEPS_WRITTEN {path}", flush=True)

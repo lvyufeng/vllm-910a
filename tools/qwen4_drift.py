@@ -109,6 +109,76 @@ def _pad_projection(stack, projection, method_type, sizes):
     _override(stack, method, "apply", padded)
 
 
+def _tree_sites(mode):
+    if mode not in ("shared", "shared-hc"):
+        raise ValueError("Expected a shared or shared-hc tree control")
+    branches = ("shared",) if mode == "shared" else ("shared", "attn", "mlp")
+    return {f"{i}.{name}": [] for i in range(3) for name in branches}
+
+
+def _tree_projection(stack, projection, method_type, sizes, *, hc):
+    """Temporarily change one GEMM, not the enclosing TP layer or collective."""
+    if __package__:
+        from .probe_projection_910a import _tree_dot
+    else:
+        from probe_projection_910a import _tree_dot
+
+    method, weight = projection.quant_method, projection.weight
+    if (
+        type(method) is not method_type
+        or projection.bias is not None
+        or projection.custom_op is not None
+        or projection.gather_output
+        or projection.tp_size != (1 if hc else 8)
+        or weight.shape != ((272, 8192) if hc else (128, 2048))
+        or weight.dtype != (torch.bfloat16 if hc else torch.float16)
+    ):
+        raise ValueError("Expected a TP8 shared shard or replicated HC projection")
+    # Expand exactly as in the frozen control. Never use HC alignment columns
+    # in arithmetic, but preserve the layer's public width when returning.
+    host = weight.detach().cpu()[: 260 if hc else 128].float()
+    if not torch.isfinite(host).all():
+        raise ValueError("Non-finite tree projection weight")
+    transposed = host.T.contiguous().to(weight.device, copy=True)
+
+    def apply(layer, x, bias=None):
+        if layer is not projection or layer.weight is not weight or bias is not None:
+            raise ValueError("Unexpected tree projection owner, weight or bias")
+        if (
+            x.ndim != 2
+            or x.shape[1] != weight.shape[1]
+            or not 1 <= len(x) <= 16
+            or x.dtype != torch.float16
+            or x.device != weight.device
+        ):
+            raise ValueError("Expected 1..16 FP16 rows for tree projection")
+        y = _tree_dot(x.float().T.contiguous(), transposed).half()
+        if hc:
+            y = torch.nn.functional.pad(y, (0, 12))
+        if y.shape != (len(x), len(weight)) or y.dtype != x.dtype or y.device != x.device:
+            raise ValueError("Invalid tree projection output")
+        sizes.append(len(x))
+        return y
+
+    _override(stack, method, "apply", apply)
+
+
+def _install_tree(stack, layers, method_type, mode):
+    calls = _tree_sites(mode)
+    for key, sizes in calls.items():
+        idx, branch = key.split(".")
+        block = layers[int(idx)]
+        if branch == "shared":
+            projection = block.mlp.shared_expert.gate_up_proj
+        else:
+            hc = getattr(block, f"{branch}_hyper_connection")
+            if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
+                raise ValueError("Unexpected HC split for tree projection")
+            projection = hc.input_mix_weight_down_block_inject
+        _tree_projection(stack, projection, method_type, sizes, hc=branch != "shared")
+    return calls
+
+
 class _Recorder:
     """One live request on one TP rank; only an explicit control changes a projection."""
 
@@ -116,6 +186,7 @@ class _Recorder:
         self.pad_method = pad_method
         self.detailed = detailed
         self.padded = {}
+        self.tree_calls = {}
         self.ple_layers = set()
         self.prompt = list(prompt)
         self.rank = rank
@@ -358,6 +429,8 @@ class _Recorder:
             raise ValueError("Incomplete or padded prefill")
         if self.pad_method is not None and (not self.padded or any(v != self.chunks for v in self.padded.values())):
             raise ValueError("Incomplete padded projection coverage")
+        if any(sizes != self.chunks for sizes in self.tree_calls.values()):
+            raise ValueError("Incomplete tree projection coverage")
         records = {key: value.cpu().contiguous() for key, value in self.records.items()}
         first = 0
         for chunk, size in enumerate(self.chunks):
@@ -416,11 +489,13 @@ def _check_ple_history(records, chunk, layer):
 class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
-    def start_qwen4_prefill(self, prompt, pad_qkvz=False):
+    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None):
         from vllm.distributed import get_tp_group
 
         if getattr(self, "_prefill_hooks", None) is not None:
             raise RuntimeError("Prefill observer already installed")
+        if tree is not None and not pad_qkvz:
+            raise ValueError("Tree control requires the QKVZ padding baseline")
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
@@ -433,6 +508,8 @@ class PrefillWorker:
         with recorder.attach(model, get_tp_group().device_communicator) as hooks:
             if recorder.ple_layers != {1}:
                 raise ValueError("Expected the Qwen4-35B-A3B PLE at layer 1")
+            if tree is not None:
+                recorder.tree_calls = _install_tree(hooks, model.model.layers, method, tree)
             self._prefill_hooks = hooks.pop_all()
         self._prefill_recorder = recorder
 
@@ -450,6 +527,8 @@ class PrefillWorker:
         path = Path(destination) / f"rank-{self.rank}.json"
         with path.open("x") as out:
             report = {"rank": self.rank, "chunks": recorder.chunks, "rows": rows, "padded_qkvz": recorder.padded}
+            if recorder.tree_calls:
+                report["tree_calls"] = recorder.tree_calls
             json.dump(report, out, allow_nan=False)
 
     def check_frozen_projections(self, fixed_k=False):
@@ -494,7 +573,7 @@ def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     return result
 
 
-def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
+def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None):
     """Require the same observation sites on every rank before ordering differences."""
     reports = [json.loads((path / f"rank-{r}.json").read_text()) for r in range(tp)]
     chunks = reports[0]["chunks"]
@@ -504,6 +583,9 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
             raise ValueError("Expected all 30 TP8 GDN projections to process each chunk")
     elif padded:
         raise ValueError("Unexpected QKVZ padding in the baseline")
+    if tree is not None and not pad_qkvz:
+        raise ValueError("Tree control requires padded QKVZ")
+    expected_tree = {} if tree is None else dict.fromkeys(_tree_sites(tree), chunks)
     first, shared, first_route = None, None, None
     first_set_change = None
     changes = reductions = 0
@@ -538,6 +620,8 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
             raise ValueError("Inconsistent prefill ranks or chunks")
         if report.get("padded_qkvz", {}) != padded:
             raise ValueError("Inconsistent QKVZ padding across ranks")
+        if report.get("tree_calls", {}) != expected_tree:
+            raise ValueError("Inconsistent tree projection coverage across ranks")
         rows = report["rows"]
         if not rows or any(("baseline_digest" in row) == baseline for row in rows):
             raise ValueError("Unexpected comparison mode")
@@ -570,6 +654,7 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
     return {
         "chunks": chunks,
         "padded_qkvz_layers": len(padded),
+        **({"tree": tree, "tree_sites": len(expected_tree)} if tree else {}),
         "reductions": reductions,
         "changed_sites": changes,
         "first": first,
