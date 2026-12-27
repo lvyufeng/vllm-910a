@@ -30,6 +30,7 @@ def copy_bundle(stage, runtime, cfg):
         "qwen4_steps",
         "qwen4_drift",
         "pd_connector_910a",
+        "probe_pd_pair_910a",
         "int8_head_910a",
         "probe_int8_head",
         "int8_experts_910a",

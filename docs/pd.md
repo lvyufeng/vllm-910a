@@ -33,6 +33,28 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 ./run.sh tools/probe.py "${args[@]}" \
 
 当前只支持一次短文本请求，不启用本地前缀缓存、投机解码、多模态或跨并行度转换。完整提示必须放得进批次。回读会强制同步，且整页传输包括未使用区域，勿用作性能数据。目录含可还原的提示、模型状态和得分，不能公开、混用或作为不可信输入；完成后核对路径并按本地数据保留要求清理。见[真机结果](validation.md)。
 
+## 两个 TP4 引擎同时驻留
+
+先确认已独占分配同一台机器的八张卡，且本地有足够空间保存四个完整分片。下列命令是串行实验的**独立替代方案**，每次创建新目录，不读取串行实验的缓存。
+
+```bash
+set -e
+umask 077
+base=$(mktemp -d /dev/shm/qwen4-pair.XXXXXXXX)
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1 \
+  ./run.sh -m probe_pd_pair_910a --model "${model:?}" --real \
+  --p-devices 0,1,2,3 --d-devices 4,5,6,7 --kv-cache-mib 256 \
+  --max-num-batched-tokens 8 --prompt-ids 760 6511 314 9338 369 \
+  --max-tokens 8 --logprobs 5 --work-dir "$base/request" \
+  --ready-timeout 550 --handoff-timeout 480 --run-timeout 820 --stop-timeout 60
+```
+
+[协调器](../tools/probe_pd_pair_910a.py)不导入 torch 或 vLLM。`--work-dir` 必须是尚不存在的绝对路径；其下的两个工作目录与 `pages` 均为私有目录。两个子进程分别只看到四张卡。收到两条 `PD_PAIR_READY` 后才放行，D 等待完整、前缀相符的文件再提交请求。P 在 D 退出并通过复核后才接收停止指令。
+
+检查末尾有 `PD_PAIR_OK cached=4 restored_ranks=0,1,2,3 tp=4`，并核对退出码和实际输出。P 的文件头须具有同一个请求号；D 的四条 `verified restore` 也须具有同一个请求号、分量数与字节数。两个独立引擎的请求号不要求彼此相等。保留默认 INFO 日志，否则无法验证回读。该模式不采集逐步 logits，不能替代串行模式的同历史分数对照。
+
+四个超时参数单位均为秒，分别限制两端就绪、分片就绪、放行至完成及退出等待。运行期限包含 D 等待分片的时间，冷启动可能显著变慢。拒绝重用目录；即使失败也不会删除页文件。超时或收到终止信号时只清理本次创建的两个进程组，仍需用 `npu-smi info` 复核。**仅限单次交接**，并非多请求流水线。
+
 ## 原生传输依赖核对
 
 `SupportsHMA` 只是允许连接器接入混合缓存管理器，不保证它能传输所有页。在锁定的 vllm-ascend `cf929ec9bcb1` 中，优先考察新版 Mooncake Pull：`distributed/kv_transfer/kv_p2p/mooncake/base_worker.py` 有共享页、循环页和 Mamba 分支。传输引擎在 worker 初始化时才加载 `mooncake.engine` 或 `memfabric_hybrid`。**只导入调度器不能证明可传输。** 上游 NIXL 的默认设备映射不包含 NPU；AscendStore 共享池的双状态约束也不能直接用于只有一份短卷积状态的 PLE。
