@@ -98,6 +98,7 @@ def main():
     parser.add_argument("--max-num-batched-tokens", type=int, default=16)
     parser.add_argument("--pd-role", choices=("producer", "consumer"), help="Test a local V1 N-1 handoff")
     parser.add_argument("--pd-dir", type=Path, help="Trusted private transfer directory, fresh for each pair")
+    parser.add_argument("--int8-head", type=Path, help="Trusted local 910A head library; eager AR only")
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -125,6 +126,12 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.int8_head:
+        if not args.real or args.init_only or args.mtp or args.pd_role or args.trace:
+            parser.error("--int8-head requires real AR generation without PD or --trace")
+        if not args.int8_head.is_file():
+            parser.error("--int8-head requires a locally built shared library")
+        extension = "qwen4_steps.StepWorker"
     if args.trace_steps:
         if args.init_only or not args.real:
             parser.error("--trace-steps requires --real generation")
@@ -183,6 +190,14 @@ def main():
     print(f"LLM_CREATED weights={load_format}", flush=True)
     if args.init_only:
         return
+    if args.int8_head:
+        widths = dict(
+            engine.collective_rpc("enable_int8_projection", args=(str(args.int8_head.resolve()), args.tp_size))
+        )
+        if widths != {i: 248320 // args.tp_size for i in range(args.tp_size)}:
+            raise RuntimeError(f"Incomplete INT8 head installation: {widths}")
+        print("INT8_HEAD_READY", widths, flush=True)
+        previous = dict.fromkeys(widths, 0)
     params = vllm.SamplingParams(max_tokens=args.max_tokens, temperature=0, ignore_eos=True, logprobs=args.logprobs)
     for iteration, prompt in enumerate(request_sequence(args.prompt_ids, args.repeat, args.interleave_ids)):
         print(f"REQUEST run={iteration + 1} prompt_ids={prompt}", flush=True)
@@ -215,6 +230,12 @@ def main():
                 engine.collective_rpc("finish_qwen4_steps", args=finish_args)
         if args.trace_steps:
             print(f"STEPS_WRITTEN {path}", flush=True)
+        if args.int8_head:
+            counts = dict(engine.collective_rpc("int8_projection_counts"))
+            if counts.keys() != previous.keys() or any(counts[r] - previous[r] < len(tokens) for r in counts):
+                raise RuntimeError(f"INT8 projection not observed on all ranks: {previous} -> {counts}")
+            print("INT8_HEAD_ROWS", counts, flush=True)
+            previous = counts
         if args.trace and iteration == 0:
             engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))
             print(f"TRACE_WRITTEN {args.trace}", flush=True)

@@ -140,6 +140,15 @@ def checked_trace(records, prompt, tokens, metrics=None, cached=0):
 class StepWorker:
     """vLLM worker extension. Instance overrides last only for one generate()."""
 
+    def enable_int8_projection(self, library, tp):
+        from int8_head_910a import install_projection
+
+        self._int8_projection = install_projection(self.model_runner.get_model(), library, tp)
+        return self.rank, self._int8_projection.op.vocab
+
+    def int8_projection_counts(self):
+        return self.rank, self._int8_projection.rows
+
     def start_qwen4_steps(self):
         if self.rank != 0:
             return
