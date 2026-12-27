@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Isolate a real layer-0 TP8 GDN input projection. No distributed groups or model hooks."""
+"""Local FP16 projection controls: standalone GDN or frozen inputs from a TP8 worker."""
 
 import argparse
 import json
@@ -54,19 +54,100 @@ def layouts(x, weight):
         yield f"pad{size}", lambda padded=padded: F.linear(padded, weight)[: len(x)]
 
 
-def measure(fn, reference, repeats):
+def measure(fn, reference, repeats, *, observed=None, split=None):
     batch = [fn() for _ in range(repeats)]
     actual = torch.stack([v.detach().cpu() for v in batch])
     if actual.dtype != torch.float16 or actual.shape[1:] != reference.shape or not torch.isfinite(actual).all():
         raise ValueError("Bad projection output")
     err = (actual.double() - reference).abs()
-    return {
-        "variants": len({_digest(value) for value in actual}),
+    digests = [_digest(value) for value in actual]
+    stats = {
+        "variants": len(set(digests)),
         "changed_coordinates": int((actual != actual[0]).any(dim=0).sum()),
         "max_abs_to_fp64": err.max().item(),
         "mean_abs_to_fp64": err.mean().item(),
-        "first_digest": _digest(actual[0]),
+        "first_digest": digests[0],
     }
+    if observed is not None:
+        stats["matches_live"] = digests.count(_digest(observed))
+    if split is not None:
+        for key, cols in (("down", slice(None, split)), ("inject", slice(split, None))):
+            parts = [_digest(value[:, cols].contiguous()) for value in actual]
+            stats[key] = dict(
+                variants=len(set(parts)),
+                first_digest=parts[0],
+                matches_live=parts.count(_digest(observed[:, cols].contiguous())),
+            )
+    return stats
+
+
+@torch.inference_mode()
+def frozen_projection(layer, method_type, inputs, observed, *, padding=0, split=None, repeats=64):
+    """Repeat only a local, bias-free GEMM, never the parallel layer's forward."""
+    weight, method = layer.weight.detach(), layer.quant_method
+    if (
+        type(method) is not method_type
+        or layer.bias is not None
+        or "apply" in vars(method)
+        or layer.custom_op is not None
+        or layer.gather_output
+        or inputs.device.type != "cpu"
+        or observed.device.type != "cpu"
+        or inputs.ndim != 2
+        or weight.ndim != 2
+        or weight.shape[1] != inputs.shape[1]
+        or not 0 <= padding < weight.shape[0]
+        or observed.shape != (len(inputs), weight.shape[0] - padding)
+        or (split is not None and not 0 < split < observed.shape[1])
+        or not 1 <= len(inputs) <= 16
+        or not 2 <= repeats <= 128
+        or any(t.dtype != torch.float16 for t in (inputs, observed))
+        or not (
+            weight.dtype == torch.float16
+            or (split == 256 and padding == 12 and weight.shape == (272, 8192) and weight.dtype == torch.bfloat16)
+        )
+    ):
+        raise ValueError(
+            f"Expected unmodified local projection and FP16 CPU observations; got {type(layer).__name__} "
+            f"{type(method).__name__}, override={'apply' in vars(method)}, "
+            f"custom={type(getattr(layer, 'custom_op', None)).__name__}, "
+            f"gather={layer.gather_output}, bias={layer.bias is not None}, "
+            f"layouts={[(list(t.shape), str(t.dtype), str(t.device)) for t in (weight, inputs, observed)]}"
+        )
+    n, width = observed.shape
+    # Qwen4 constructs HC with BF16 parameters even for FP16 activations.
+    # Use the loaded weight and its dispatch unchanged, including on the NPU.
+    host = weight.cpu().contiguous()
+    reference = inputs.double() @ host[:width].double().T
+    if not torch.isfinite(reference).all() or not torch.isfinite(observed).all():
+        raise ValueError("Invalid frozen projection reference")
+    x = inputs.to(weight.device, copy=True)
+    result = dict(
+        rows=n,
+        repeats=repeats,
+        shape=list(weight.shape),
+        weight_dtype=str(host.dtype),
+        method=type(method).__name__,
+        input=_digest(inputs),
+        weight=_digest(host),
+        observed=_digest(observed),
+    )
+    for size in (n, 64, 128):
+        name = "original" if size == n else f"pad{size}"
+        arg = x if size == n else F.pad(x, (0, 0, 0, size - n))
+
+        def run(arg=arg):
+            y = method.apply(layer, arg, bias=None)
+            if y.shape != (len(arg), len(weight)) or y.device != weight.device:
+                raise ValueError("Unexpected frozen projection output shape or device")
+            return y[:n, :width]
+
+        result[name] = measure(run, reference, repeats, observed=observed, split=split)
+        if _digest(arg[:n].cpu()) != result["input"] or (size > n and arg[n:].cpu().count_nonzero()):
+            raise ValueError("Frozen projection input changed")
+        if _digest(layer.weight.detach().cpu().contiguous()) != result["weight"]:
+            raise ValueError("Frozen projection weight changed")
+    return result
 
 
 def main():

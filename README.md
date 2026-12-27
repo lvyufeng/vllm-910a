@@ -13,7 +13,7 @@
 | [PD 交接诊断](docs/pd.md) | TP4→TP4，单机串行或双端同驻，V1 混合缓存、私有文件 | 短样本逐字节回读及 8 个输出 ID 对齐，旧目录拒绝及超时退出已测；不是网络传输或常驻服务 |
 | [INT8 输出头](docs/int8-head.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数 | 同输入有翻转；[单开或与专家联合均未加速](docs/validation.md#tp8-eager-32-token-离线测速) |
 | [路由专家 W8A8](docs/int8-moe.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数及共享专家 | 40 层同路由对照通过；[32 token 暖机吞吐低于 FP16](docs/validation.md#tp8-eager-32-token-离线测速) |
-| [图接口诊断](docs/graph.md) | TP8 第 0 层路由专家、单卡 GDN 单步递推 | 专家 192 次分卡对照通过；独立状态图 9 次回放未改未选槽。原生捕获失败，未启用整模图 |
+| [图接口诊断](docs/graph.md) | TP8 第 0 层路由专家及 GDN 递推 | 专家 192 次分卡对照通过；首层 GDN 用真实状态副本核对了物理槽复用和 k=1 拒绝恢复。原生捕获失败，未启用整模图 |
 | 长上下文 | 尚无新版整模验收 | 旧栈性能不可套用 |
 
 详见[真机记录](docs/validation.md)与[版本记录](CHANGELOG.md)。
@@ -80,7 +80,7 @@ done
   results/ar/run-001.safetensors results/mtp1/run-001.safetensors --json results/compare.json
 ```
 
-比较发现 top-1 不同会在写出报告后以非零状态退出。逐步记录只校验输入、采样决策、历史长度和递归状态的恢复计数，不能证明所有缓存内容一致。
+比较发现 top-1 不同会在写出报告后以非零状态退出。逐步记录只校验输入、采样决策、历史长度和递归状态的恢复计数。要逐字节核对第 0 层的有效卷积窗口和递归状态，使用[首层 GDN 副本回放探针](docs/graph.md#真实请求的首层-gdn-缓存副本对照)。两者都不能证明所有缓存内容一致。
 
 要排查第一个预测前的分数波动，使用[逐层预填充对照](docs/drift.md)。这是 `tools/probe.py` 的独立选项 `--trace-prefill`，与上述两种记录模式互斥。
 

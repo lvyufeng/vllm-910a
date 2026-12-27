@@ -23,6 +23,7 @@ _HC_ROWS = tuple(
     for field in ("norm", "down", "inject", "activated", "gate")
 )
 _MOE_ROWS = (
+    "shared.input",
     "shared.gate_up",
     "shared.activated",
     "shared.down",
@@ -302,6 +303,7 @@ class _Recorder:
             for branch in ("attn", "mlp"):
                 self._observe_hc(stack, getattr(block, f"{branch}_hyper_connection"), tag + f"hc.{branch}.")
             expert = block.mlp.shared_expert
+            pre(expert.gate_up_proj, "shared.input")
             post(expert.gate_up_proj, "shared.gate_up")
             pre(expert.down_proj, "shared.activated")
             post(expert.down_proj, "shared.down")
@@ -450,6 +452,45 @@ class PrefillWorker:
             report = {"rank": self.rank, "chunks": recorder.chunks, "rows": rows, "padded_qkvz": recorder.padded}
             json.dump(report, out, allow_nan=False)
 
+    def check_frozen_projections(self):
+        from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+        if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
+            raise RuntimeError("Frozen projections require a completed baseline and no active hooks")
+        layers = self.model_runner.get_model().model.layers
+        return self.rank, _frozen_sites(layers, self._prefill_baseline, AscendUnquantizedLinearMethod)
+
+
+def _frozen_sites(layers, values, method_type):
+    if __package__:
+        from .probe_projection_910a import frozen_projection
+    else:
+        from probe_projection_910a import frozen_projection
+
+    result = {}
+    for i in (0, 1):
+        tag = f"0.layer.{i}.shared."
+        projection = layers[i].mlp.shared_expert.gate_up_proj
+        if projection.weight.shape != (128, 2048) or projection.tp_size != 8:
+            raise ValueError("Expected the TP8 shared gate/up shard")
+        result[tag + "gate_up"] = frozen_projection(
+            projection, method_type, values[tag + "input"], values[tag + "gate_up"]
+        )
+    tag = "0.layer.2.hc.attn."
+    hc = layers[2].attn_hyper_connection
+    down = hc.input_mix_weight_down_block_inject
+    if (
+        down.tp_size != 1
+        or down.weight.shape != (272, 8192)
+        or (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12)
+    ):
+        raise ValueError("Expected the replicated HC down/inject projection")
+    observed = torch.cat((values[tag + "down"], values[tag + "inject"]), -1)
+    result[tag + "down_inject"] = frozen_projection(
+        down, method_type, values[tag + "norm"], observed, padding=hc.pad_size, split=hc.hc_lowrank
+    )
+    return result
+
 
 def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
     """Require the same observation sites on every rank before ordering differences."""
@@ -475,6 +516,7 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
         ".ple.state_in",
         ".ple.state_out",
         *(f".{name}" for name in _HC_ROWS),
+        ".shared.input",
         ".shared.gate",
         ".merge.output",
         ".attn.input",

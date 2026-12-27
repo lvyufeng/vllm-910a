@@ -182,11 +182,11 @@ def test_detail_copies_before_inplace_merge_and_skips_hc_padding():
     assert not any(name.startswith("_maybe_") for name in vars(runner))
 
 
-@pytest.mark.parametrize("replica", ["hc.attn.down", "hc.mlp.inject", "shared.gate", "merge.output"])
+@pytest.mark.parametrize("replica", ["hc.attn.down", "hc.mlp.inject", "shared.input", "shared.gate", "merge.output"])
 def test_merge_summary_distinguishes_shards_from_replicas(tmp_path, replica):
     for rank in (0, 1):
         values = {"0.layer.0." + k: torch.tensor([rank]) for k in (*drift._MOE_ROWS, *drift._HC_ROWS)}
-        for field in (*drift._HC_ROWS, "shared.gate", "merge.output"):
+        for field in (*drift._HC_ROWS, "shared.input", "shared.gate", "merge.output"):
             if field != replica:
                 values["0.layer.0." + field].zero_()
         if not rank:
