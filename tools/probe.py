@@ -237,6 +237,9 @@ def main():
         action="store_true",
         help="After TP8 prefill: repeat shared and HC GEMMs on fixed inputs",
     )
+    parser.add_argument(
+        "--check-fixed-k", action="store_true", help="Also compare an explicit FP32 tree with --check-projections"
+    )
     parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument(
@@ -312,6 +315,8 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.check_fixed_k and not args.check_projections:
+        parser.error("--check-fixed-k requires --check-projections")
     if args.check_projections and (not args.trace_prefill or args.tp_size != 8):
         parser.error("--check-projections requires --trace-prefill and TP8")
     if args.pad_qkvz and (not args.trace_prefill or args.tp_size != 8):
@@ -504,7 +509,7 @@ def main():
         label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
     if args.check_projections:
-        replies = engine.collective_rpc("check_frozen_projections")
+        replies = engine.collective_rpc("check_frozen_projections", args=(args.check_fixed_k,))
         sites = dict(replies)
         if len(replies) != 8 or set(sites) != set(range(8)):
             raise RuntimeError("Incomplete fixed projection reports")

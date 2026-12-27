@@ -57,6 +57,10 @@ def layouts(x, weight):
 def measure(fn, reference, repeats, *, observed=None, split=None):
     batch = [fn() for _ in range(repeats)]
     actual = torch.stack([v.detach().cpu() for v in batch])
+    return _summarize(actual, reference, observed, split)
+
+
+def _summarize(actual, reference, observed, split):
     if actual.dtype != torch.float16 or actual.shape[1:] != reference.shape or not torch.isfinite(actual).all():
         raise ValueError("Bad projection output")
     err = (actual.double() - reference).abs()
@@ -81,8 +85,100 @@ def measure(fn, reference, repeats, *, observed=None, split=None):
     return stats
 
 
+def _tree_dot(x_t, w_t):
+    """FP32 control only. K-major means both halves of every add are contiguous."""
+    if (
+        x_t.ndim != 2
+        or w_t.ndim != 2
+        or x_t.device != w_t.device
+        or x_t.dtype != torch.float32
+        or w_t.dtype != torch.float32
+        or not x_t.is_contiguous()
+        or not w_t.is_contiguous()
+        or len(x_t) != len(w_t)
+        or len(x_t) not in (2048, 8192)
+        or not 1 <= x_t.shape[1] <= 16
+        or not 1 <= w_t.shape[1] <= 272
+    ):
+        raise ValueError("Expected contiguous FP32 short projection operands in K-major order")
+    outputs = []
+    for rows in x_t.split(4, dim=1):
+        # At most 8192 * 4 * 272 floats in the initial product. Do not
+        # accumulate in-place: the input halves must outlive each add.
+        sums = rows.contiguous().unsqueeze(2) * w_t.unsqueeze(1)
+        while len(sums) > 1:
+            half = len(sums) // 2
+            sums = sums[:half] + sums[half:]
+        outputs.append(sums[0])
+    return torch.cat(outputs, dim=0)
+
+
+def _host_tree(inputs, weight):
+    """Independent layout: one input row at a time, K in the last dimension."""
+    outputs = []
+    for row in inputs:
+        work = weight * row
+        while work.shape[-1] > 1:
+            left, right = work.chunk(2, dim=-1)
+            work = left + right
+        outputs.append(work[:, 0])
+    return torch.stack(outputs)
+
+
 @torch.inference_mode()
-def frozen_projection(layer, method_type, inputs, observed, *, padding=0, split=None, repeats=64):
+def fixed_k_control(inputs, host, observed, device, repeats, split=None):
+    """Compare the device reduction, its cast, and the original GEMM separately."""
+    if (
+        inputs.device.type != "cpu"
+        or host.device.type != "cpu"
+        or observed.device.type != "cpu"
+        or inputs.dtype != torch.float16
+        or observed.dtype != torch.float16
+        or host.dtype not in (torch.float16, torch.bfloat16)
+        or inputs.ndim != 2
+        or host.ndim != 2
+        or observed.ndim != 2
+        or not 1 <= len(inputs) <= 16
+        or type(repeats) is not int
+        or not 2 <= repeats <= 64
+        or inputs.shape[1] != host.shape[1]
+        or len(observed) != len(inputs)
+        or (host.shape, observed.shape[1], split) not in (((128, 2048), 128, None), ((272, 8192), 260, 256))
+        or not torch.isfinite(observed).all()
+    ):
+        raise ValueError("Expected frozen TP8 shared or HC observations")
+    # Never interpret BF16 storage as FP16. The diagnostic's inputs are
+    # exact FP32 expansions; the live projection is not converted or replaced.
+    x, w = inputs.float(), host[: observed.shape[1]].float()
+    cpu = _host_tree(x, w)
+    reference = x.double() @ w.double().T
+    if not torch.isfinite(cpu).all() or not torch.isfinite(reference).all():
+        raise ValueError("Non-finite fixed-tree reference")
+    x_t, w_t = (v.T.contiguous().to(device, copy=True) for v in (x, w))
+    batch = [_tree_dot(x_t, w_t) for _ in range(repeats)]
+    rounded = [value.half() for value in batch]
+    raw = torch.stack([value.cpu() for value in batch])
+    actual = torch.stack([value.cpu() for value in rounded])
+    if not torch.isfinite(raw).all() or raw.shape != (repeats, *cpu.shape):
+        raise ValueError("Invalid fixed-tree output")
+    if any(_digest(t.cpu()) != _digest(v.T.contiguous()) for t, v in ((x_t, x), (w_t, w))):
+        raise ValueError("Fixed-tree operands changed")
+    stats = _summarize(actual, reference, observed, split)
+    digests = [_digest(row) for row in raw]
+    stats.update(
+        fp32_variants=len(set(digests)),
+        fp32_first_digest=digests[0],
+        fp32_matches_cpu=digests.count(_digest(cpu)),
+        fp32_max_abs_to_cpu=(raw - cpu).abs().max().item(),
+        fp32_max_abs_to_fp64=(raw.double() - reference).abs().max().item(),
+        cast_mismatches=int((actual.view(torch.int16) != raw.half().view(torch.int16)).sum()),
+        rounded_reference_mismatches=int((actual[0] != reference.half()).sum()),
+    )
+    return stats
+
+
+@torch.inference_mode()
+def frozen_projection(layer, method_type, inputs, observed, *, padding=0, split=None, repeats=64, fixed_k=False):
     """Repeat only a local, bias-free GEMM, never the parallel layer's forward."""
     weight, method = layer.weight.detach(), layer.quant_method
     if (
@@ -147,6 +243,8 @@ def frozen_projection(layer, method_type, inputs, observed, *, padding=0, split=
             raise ValueError("Frozen projection input changed")
         if _digest(layer.weight.detach().cpu().contiguous()) != result["weight"]:
             raise ValueError("Frozen projection weight changed")
+    if fixed_k:
+        result["fixed_k"] = fixed_k_control(inputs, host, observed, weight.device, repeats, split)
     return result
 
 

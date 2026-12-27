@@ -452,16 +452,18 @@ class PrefillWorker:
             report = {"rank": self.rank, "chunks": recorder.chunks, "rows": rows, "padded_qkvz": recorder.padded}
             json.dump(report, out, allow_nan=False)
 
-    def check_frozen_projections(self):
+    def check_frozen_projections(self, fixed_k=False):
         from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
         if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
             raise RuntimeError("Frozen projections require a completed baseline and no active hooks")
         layers = self.model_runner.get_model().model.layers
-        return self.rank, _frozen_sites(layers, self._prefill_baseline, AscendUnquantizedLinearMethod)
+        return self.rank, _frozen_sites(
+            layers, self._prefill_baseline, AscendUnquantizedLinearMethod, fixed_k=fixed_k
+        )
 
 
-def _frozen_sites(layers, values, method_type):
+def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     if __package__:
         from .probe_projection_910a import frozen_projection
     else:
@@ -474,7 +476,7 @@ def _frozen_sites(layers, values, method_type):
         if projection.weight.shape != (128, 2048) or projection.tp_size != 8:
             raise ValueError("Expected the TP8 shared gate/up shard")
         result[tag + "gate_up"] = frozen_projection(
-            projection, method_type, values[tag + "input"], values[tag + "gate_up"]
+            projection, method_type, values[tag + "input"], values[tag + "gate_up"], fixed_k=fixed_k
         )
     tag = "0.layer.2.hc.attn."
     hc = layers[2].attn_hyper_connection
@@ -487,7 +489,7 @@ def _frozen_sites(layers, values, method_type):
         raise ValueError("Expected the replicated HC down/inject projection")
     observed = torch.cat((values[tag + "down"], values[tag + "inject"]), -1)
     result[tag + "down_inject"] = frozen_projection(
-        down, method_type, values[tag + "norm"], observed, padding=hc.pad_size, split=hc.hc_lowrank
+        down, method_type, values[tag + "norm"], observed, padding=hc.pad_size, split=hc.hc_lowrank, fixed_k=fixed_k
     )
     return result
 
