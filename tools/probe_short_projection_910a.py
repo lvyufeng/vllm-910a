@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check a standalone 910A FP16 Cube projection, not generation or a speedup claim."""
+
+import argparse
+import json
+import statistics
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+
+if __package__:
+    from .probe_projection_910a import _digest, _summarize, load_projection
+    from .short_projection_910a import ShortProjection, exact_hc_weight, pack
+else:
+    from probe_projection_910a import _digest, _summarize, load_projection
+    from short_projection_910a import ShortProjection, exact_hc_weight, pack
+
+
+def shard_qkv(q, k, v, rank):
+    # TP8: two packed query+gate heads per rank, four replicas per KV head.
+    if (
+        type(rank) is not int
+        or not 0 <= rank < 8
+        or q.shape != (8192, 2048)
+        or k.shape != (512, 2048)
+        or v.shape != k.shape
+        or any(t.device.type != "cpu" or t.dtype != torch.float16 for t in (q, k, v))
+    ):
+        raise ValueError("Expected Qwen4 TP8 QSA Q/gate, K and V weights")
+    return torch.cat([q.chunk(8)[rank], k.chunk(2)[rank // 4], v.chunk(2)[rank // 4]])
+
+
+def examples(model, rank, hc):
+    index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+
+    def weight(path):
+        key = "model.language_model.layers." + path + ".weight"
+        with safe_open(model / index[key], framework="pt", device="cpu") as reader:
+            return reader.get_tensor(key).half()
+
+    x, qkvz = load_projection(model, rank, hc)
+    x = x.detach().cpu().contiguous()
+    if x.shape != (5, 2048) or x.dtype != torch.float16:
+        raise ValueError("Expected the first five-token attention input")
+    yield "layer0.gdn", x, qkvz
+    # These two controls use real weights but *reuse* the first GDN input.
+    # They are not the activations seen by the shared expert or by layer 3.
+    parts = [weight(f"0.mlp.shared_expert.{p}_proj") for p in ("gate", "up")]
+    if any(w.shape != (512, 2048) for w in parts):
+        raise ValueError("Expected two 512-row shared weights")
+    yield "layer0.shared_proxy", x, torch.cat([w.chunk(8)[rank] for w in parts])
+    q, k, v = [weight(f"3.self_attn.{p}_proj") for p in "qkv"]
+    yield "layer3.qsa_proxy", x, shard_qkv(q, k, v, rank)
+
+
+def check_integer(op, weight, rows):
+    if (
+        weight.device.type != "cpu"
+        or rows.device.type != "cpu"
+        or rows.dtype != torch.float16
+        or weight.dtype != torch.float16
+        or rows.shape != (16, op.k)
+        or weight.shape != (op.n, op.k)
+        or any(not torch.equal(t, t.round()) or not t.abs().max() <= 3 for t in (weight, rows))
+    ):
+        raise ValueError("Expected small integer-valued CPU FP16 operands")
+    expected = (rows.double() @ weight.double().T).float()
+    for n in (1, 16, 5, 2, 4):
+        actual = op(rows[:n].to(op.device)).cpu()
+        if actual.dtype != torch.float32 or not torch.equal(actual, expected[:n]):
+            raise AssertionError(f"Wrong integer projection at {n}x{op.k}x{op.n}")
+        # Reuse after 16 rows deliberately leaves unrelated padding in scratch.
+        live = op.az[:, :n].cpu().permute(1, 0, 2).reshape(n, op.k)
+        if not torch.equal(live, rows[:n]):
+            raise AssertionError("Wrong live activation tile")
+    if not torch.equal(op.weight.cpu(), pack(weight)):
+        raise AssertionError("Packed weight changed")
+
+
+def check_results(raw, rounded, baseline, x, weight, observed=None):
+    ref = x.double() @ weight.double().T
+    size = (len(raw), *ref.shape)
+    if (
+        raw.dtype != torch.float32
+        or raw.shape != size
+        or len(raw) < 2
+        or rounded.shape != size
+        or baseline.shape != size
+        or not torch.isfinite(raw).all()
+        or not torch.isfinite(ref).all()
+    ):
+        raise ValueError("Incomplete or invalid FP32 projection results")
+    # Gross numerical guard separate from repeatability and final FP16 rounding.
+    bound = (x.double().abs() @ weight.double().abs().T) * 2e-5 + 1e-7
+    delta = (raw.double() - ref).abs()
+    if (delta > bound).any():
+        raise AssertionError(f"FP32 projection outside numerical guard: max_abs={float(delta.max())}")
+    variants = len({_digest(a) for a in raw})
+    if not torch.equal(rounded.view(torch.int16), raw.half().view(torch.int16)):
+        raise AssertionError("Host and device FP16 rounding differ")
+    result = dict(
+        baseline=_summarize(baseline, ref, observed, None),
+        cube=_summarize(rounded, ref, observed, None),
+        fp32_variants=variants,
+        fp32_digest=_digest(raw[0]),
+        max_abs_fp32=float(delta.max()),
+        different_from_rounded_fp64=int((rounded[0] != ref.half()).sum()),
+    )
+    if variants != 1 or result["cube"]["variants"] != 1:
+        raise AssertionError(f"Non-repeatable Cube result: {result}")
+    return result
+
+
+def time_us(fn, stream, iters):
+    for _ in range(5):
+        fn()
+    stream.synchronize()
+    times = []
+    for _ in range(5):
+        start = time.perf_counter_ns()
+        for _ in range(iters):
+            fn()
+        stream.synchronize()
+        times.append((time.perf_counter_ns() - start) / (iters * 1000))
+    return round(statistics.median(times), 2)
+
+
+@torch.inference_mode()
+def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=None):
+    width = op.n if width is None else width
+    if (
+        not 1 <= len(host) <= 16
+        or host.shape != (len(host), op.k)
+        or host.dtype != torch.half
+        or host.device.type != "cpu"
+        or weight.shape != (op.n, op.k)
+        or weight.dtype != torch.half
+        or weight.device.type != "cpu"
+        or not 1 <= width <= op.n
+        or not 2 <= repeats <= 128
+        or not 1 <= iters <= 100
+        or (observed is not None and (observed.shape != (len(host), width) or observed.dtype != torch.half))
+    ):
+        raise ValueError("Invalid frozen projection comparison")
+    x = host.contiguous().to(op.device, copy=True)
+    controls = [baseline(x) for _ in range(repeats)]
+    raw = [op(x) for _ in range(repeats)]
+    rounded = [v.half() for v in raw]
+
+    def collect(batch):
+        return torch.stack([v.detach().cpu()[:, :width] for v in batch])
+
+    scores = collect(raw)
+    report = check_results(scores, collect(rounded), collect(controls), host, weight[:width], observed)
+    report.update(
+        input=_digest(host.contiguous()),
+        weight=_digest(weight.contiguous()),
+        rows=len(host),
+        k=op.k,
+        n=op.n,
+        live_columns=width,
+        repeats=repeats,
+        iters=iters,
+        baseline_us=time_us(lambda: baseline(x), op.stream, iters),
+        cube_us=time_us(lambda: op(x).half(), op.stream, iters),
+    )
+    if _digest(x.cpu()) != report["input"] or not torch.equal(op.weight.cpu(), pack(weight)):
+        raise AssertionError("Projection operands changed")
+    return report, scores[0]
+
+
+@torch.inference_mode()
+def frozen(inputs, weight, observed, baseline, library, device, *, hc=False, repeats=64, iters=20):
+    """For post-generation TP checks only. Never replace a layer with this callable."""
+    if hc:
+        weight = exact_hc_weight(weight)
+    op = ShortProjection(weight, library, device)
+    return measure(op, inputs, weight, baseline, repeats, iters, observed=observed, width=260 if hc else op.n)[0]
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--library", type=Path, required=True, help="Trusted locally built lib910a_short.so")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--rank", type=int, choices=range(8), default=0)
+    parser.add_argument("--repeats", type=int, default=64)
+    parser.add_argument("--iters", type=int, default=20)
+    args = parser.parse_args()
+    if not 2 <= args.repeats <= 128 or not 1 <= args.iters <= 100:
+        parser.error("Expected 2..128 repeats and 1..100 timing iterations")
+    from check_environment import check
+
+    check(device=True)
+    import torch_npu
+    from vllm_ascend.models.qwen4_exp import hc_910a
+
+    if torch.npu.device_count() != 1 or torch_npu.npu.get_soc_version() != 102:
+        parser.error("Select one allocated 910A")
+    torch.npu.set_device(0)
+    device = torch.device("npu:0")
+    rng = torch.Generator().manual_seed(293)
+    for n, k in ((16, 2048), (128, 2048), (1536, 2048), (272, 8192)):
+        w, x = (torch.randint(-3, 4, (i, k), generator=rng).half() for i in (n, 16))
+        check_integer(ShortProjection(w, args.library, device), w, x)
+        print("SHORT_INTEGER_OK", n, k, flush=True)
+    for site, host, w in examples(args.model, args.rank, hc_910a):
+        op = ShortProjection(w, args.library, device)
+        original = w.to(device)
+        full = None
+        for n in (5, 1, 2, 4):
+            report, output = measure(op, host[:n], w, lambda x: F.linear(x, original), args.repeats, args.iters)
+            if full is None:
+                full = output
+            if not torch.equal(full[:n].view(torch.int32), output.view(torch.int32)):
+                raise AssertionError(f"Prefix changed when row count changed: {site} {n}")
+            print(
+                "SHORT_PROJECTION",
+                json.dumps(dict(site=site, rank=args.rank, **report), allow_nan=False),
+                flush=True,
+            )
+    print("SHORT_OK", flush=True)
+
+
+if __name__ == "__main__":
+    main()
