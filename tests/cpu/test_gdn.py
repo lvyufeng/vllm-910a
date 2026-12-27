@@ -90,6 +90,36 @@ def _run(gdn, layer, md, x, b, a, z=None, out=None):
     return out
 
 
+def test_fixed_shard_probe_matches_fresh_tp8_forward(gdn):
+    from tools.probe_gdn_910a import repeat, stages
+
+    gen = torch.Generator().manual_seed(910)
+    layer = _Layer()
+    layer.tp_size, layer.num_k_heads, layer.num_v_heads = 8, 16, 32
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.conv1d.weight = torch.randn(1024, 1, 4, generator=gen).half()
+    layer.norm.weight = torch.randn(128, generator=gen).half()
+    layer.kv_cache = (torch.full((2, 3, 1024), float("nan")).half(), torch.full((2, 4, 128, 128), float("nan")))
+    packed = torch.randn(5, 1536, generator=gen).half()
+    ba = torch.randn(5, 8, generator=gen).half()
+    md = _md(
+        num_prefills=1,
+        num_actual_tokens=5,
+        prefill_query_start_loc=[0, 5],
+        prefill_state_indices=[1],
+        prefill_has_initial_state=[False],
+    )
+    out = torch.empty(5, 4, 128, dtype=torch.float16)
+    _run(gdn, layer, md, packed[:, :1024], *ba.chunk(2, -1), z=packed[:, 1024:], out=out)
+    row = stages(gdn, layer, packed, ba)
+    assert torch.equal(row["core"], out.flatten(1))
+    assert torch.equal(row["state"], layer.kv_cache[1][1])
+    stats = repeat(lambda: stages(gdn, layer, packed, ba), 3)
+    assert all(v["variants"] == 1 and v["max_abs"] == 0 for v in stats.values())
+    with pytest.raises(ValueError, match="matching TP8"):
+        stages(gdn, layer, packed, ba[:4])
+
+
 def _ref_norm(layer, x, z):
     w = layer.norm.weight.float().reshape(1, 1, -1)
     xf = x.float()

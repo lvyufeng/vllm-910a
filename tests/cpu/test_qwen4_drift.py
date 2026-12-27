@@ -2,6 +2,7 @@
 
 import json
 import sys
+from contextlib import ExitStack
 from types import SimpleNamespace as NS
 
 import pytest
@@ -65,6 +66,46 @@ class MoE(nn.Module):
         return self.comm.all_reduce(local)
 
 
+class PLE(nn.Module):
+    conv_state_len = 3
+
+    def __init__(self):
+        super().__init__()
+        self.ple_embedding = nn.Identity()
+        self.kv_proj = nn.Identity()
+        self.state = torch.full((3, self.conv_state_len, 2), float("nan"))
+        self.first = True
+
+    def _short_conv_dilated_dispatch(self, *, inputs, residual, outer_residual, metadata, conv_state, conv_weights):
+        assert outer_residual is not None
+        history = torch.zeros_like(conv_state[1]) if self.first else conv_state[1]
+        conv_state[1] = torch.cat((history, inputs))[-self.conv_state_len :]
+        residual.add_(1)
+
+    def forward(self, x):
+        inputs = self.kv_proj(self.ple_embedding(x))
+        gate = inputs.clone()
+        metadata = NS(
+            num_prefills=int(len(x) > 1),
+            num_decodes=int(len(x) == 1),
+            spec_sequence_masks=None,
+            num_actual_tokens=len(x),
+            state_indices_tensor=torch.tensor([1]),
+            has_initial_states_p=torch.tensor([not self.first]),
+            has_initial_states_d=torch.tensor([not self.first]),
+        )
+        self._short_conv_dilated_dispatch(
+            inputs=inputs,
+            residual=gate,
+            outer_residual=x,
+            metadata=metadata,
+            conv_state=self.state,
+            conv_weights=None,
+        )
+        self.first = False
+        return gate
+
+
 class Block(nn.Module):
     use_sequence_parallel = False
 
@@ -72,7 +113,7 @@ class Block(nn.Module):
         super().__init__()
         if linear:
             self.linear_attn = Attention(comm, True)
-            self.ple = nn.Identity()
+            self.ple = PLE()
         else:
             self.self_attn = Attention(comm, False)
         self.mlp = MoE(comm)
@@ -109,6 +150,7 @@ def observe(comm, rank, sizes, tokens=(2, 5, 6)):
         assert not layer._forward_hooks and not layer._forward_pre_hooks
         assert "_select_experts" not in vars(layer.mlp.experts)
         assert "apply" not in vars(layer.mlp.experts.quant_method)
+    assert "_short_conv_dilated_dispatch" not in vars(layers[0].ple)
     assert "all_reduce" not in vars(comm)
     return recorder
 
@@ -146,6 +188,34 @@ def test_split_prefill_rejects_stale_history_and_missing_projection():
         rec.collect(2)
 
 
+def test_ple_checks_used_state_only_and_saves_gate_before_mutation():
+    rec = observe(Communicator(), 0, [2, 1])
+    values = rec.collect(2)
+    a, b = "0.layer.0.ple.", "1.layer.0.ple."
+    assert a + "state_in" not in values
+    assert torch.equal(values[a + "gate"], values[a + "kv"])
+    assert torch.equal(values[a + "gate"] + 1, values[a + "output"])
+    assert torch.equal(values[a + "state_out"], values[b + "state_in"])
+    rec.records[b + "state_in"][0, 0] += 2
+    with pytest.raises(ValueError, match="discontinuity"):
+        rec.collect(2)
+    rec.records[b + "state_in"][0, 0] -= 2
+    rec.records[b + "state_out"][-1, -1] += 3
+    with pytest.raises(ValueError, match="state write"):
+        rec.collect(2)
+
+
+def test_ple_replicated_projection_precedes_conv_in_summary(tmp_path):
+    for rank in (0, 1):
+        values = observe(Communicator(), rank, [3]).collect(2)
+        if rank:
+            values["0.layer.0.ple.kv"][0, 1] += 1
+        rows = drift.compare(values, None)
+        (tmp_path / f"rank-{rank}.json").write_text(json.dumps({"rank": rank, "chunks": [3], "rows": rows}))
+    result = drift.summarize_ranks(tmp_path, 2, baseline=True)
+    assert result["first_rank_disagreement"] == "0.layer.0.ple.kv"
+
+
 def test_failed_install_restores_already_attached_hooks_and_methods():
     comm = Communicator()
     layers = [Block(comm, True), Block(comm, False)]
@@ -158,6 +228,7 @@ def test_failed_install_restores_already_attached_hooks_and_methods():
         assert all(not m._forward_hooks and not m._forward_pre_hooks for m in layer.modules())
     assert layers[1].mlp.experts.quant_method.apply is existing
     assert "apply" not in vars(layers[0].mlp.experts.quant_method)
+    assert "_short_conv_dilated_dispatch" not in vars(layers[0].ple)
 
 
 def test_different_expert_order_is_not_a_different_set():
@@ -209,3 +280,87 @@ def test_prefill_cli_rejects_invalid_modes(tmp_path, extra, monkeypatch, capsys)
         probe.main()
     assert error.value.code == 2 and "--trace-prefill requires" in capsys.readouterr().err
     assert not (tmp_path / "new").exists()
+
+
+class LinearMethod:
+    def apply(self, layer, x, bias=None):
+        assert bias is None
+        self.last = x
+        return x[:, :1536].contiguous()
+
+
+def projection():
+    return NS(
+        quant_method=LinearMethod(),
+        weight=torch.empty((1536, 2048), dtype=torch.float16, device="meta"),
+        bias=None,
+        tp_size=8,
+        gather_output=False,
+        custom_op=None,
+    )
+
+
+def test_projection_changes_only_local_gemm_and_restores_on_error():
+    layer, other = projection(), projection()
+    sizes = []
+    with pytest.raises(RuntimeError, match="generation failed"), ExitStack() as stack:
+        drift._pad_projection(stack, layer, LinearMethod, sizes)
+        for n in (4, 1, 16):
+            x = torch.ones(n, 2048, dtype=torch.float16)
+            y = layer.quant_method.apply(layer, x, bias=None)
+            assert torch.equal(y, x[:, :1536])
+            assert layer.quant_method.last.shape == (64, 2048)
+            assert not layer.quant_method.last[n:].count_nonzero()
+            other.quant_method.apply(other, x)
+            assert other.quant_method.last is x
+        with pytest.raises(ValueError, match="owner"):
+            layer.quant_method.apply(other, x)
+        with pytest.raises(ValueError, match="1..16"):
+            layer.quant_method.apply(layer, x.float())
+        with pytest.raises(ValueError, match="instance override"):
+            drift._pad_projection(stack, layer, LinearMethod, [])
+        raise RuntimeError("generation failed")
+    assert sizes == [4, 1, 16] and "apply" not in vars(layer.quant_method)
+
+
+@pytest.mark.parametrize("attr,value", [("bias", 1), ("tp_size", 4), ("custom_op", object()), ("gather_output", True)])
+def test_projection_refuses_other_paths(attr, value):
+    layer = projection()
+    setattr(layer, attr, value)
+    with ExitStack() as stack, pytest.raises(ValueError, match="plain bias-free"):
+        drift._pad_projection(stack, layer, LinearMethod, [])
+    assert "apply" not in vars(layer.quant_method)
+
+
+def test_projection_counts_must_match_chunks_and_all_ranks(tmp_path):
+    rec = observe(Communicator(), 0, [2, 1])
+    rec.pad_method = LinearMethod
+    rec.padded = {0: [2]}
+    with pytest.raises(ValueError, match="coverage"):
+        rec.collect(2)
+    chunks = [4, 1]
+    padded = {str(i): chunks for i in range(40) if i % 4 != 3}
+    for rank in range(8):
+        rows = [{"name": "0.input_ids", "digest": "same"}]
+        if not rank:
+            rows.append({"name": "1.head.logits"})
+        report = {"rank": rank, "chunks": chunks, "padded_qkvz": padded, "rows": rows}
+        path = tmp_path / f"rank-{rank}.json"
+        path.write_text(json.dumps(report))
+    assert drift.summarize_ranks(tmp_path, 8, baseline=True, pad_qkvz=True)["padded_qkvz_layers"] == 30
+    with pytest.raises(ValueError, match="Unexpected QKVZ"):
+        drift.summarize_ranks(tmp_path, 8, baseline=True)
+    padded["0"] = [64, 64]
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="Inconsistent QKVZ"):
+        drift.summarize_ranks(tmp_path, 8, baseline=True, pad_qkvz=True)
+
+
+@pytest.mark.parametrize("extra", [[], ["--trace-prefill", "unused", "--tp-size", "4"]])
+def test_projection_cli_requires_tp8_prefill(tmp_path, extra, monkeypatch, capsys):
+    (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen4ExpForCausalLM"]}))
+    monkeypatch.setenv("VLLM_ASCEND_910A", "1")
+    monkeypatch.setattr(sys, "argv", ["probe", "--model", str(tmp_path), "--pad-qkvz", *extra])
+    with pytest.raises(SystemExit) as error:
+        probe.main()
+    assert error.value.code == 2 and "--pad-qkvz requires" in capsys.readouterr().err

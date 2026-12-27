@@ -88,6 +88,9 @@ def main():
     traces.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
     traces.add_argument("--trace-steps", type=Path, help="New directory for per-request AR or k=1 target decisions")
     traces.add_argument("--trace-prefill", type=Path, help="Compare repeated FP16 prefill boundaries on all ranks")
+    parser.add_argument(
+        "--pad-qkvz", action="store_true", help="Only with --trace-prefill: pad local TP8 GDN QKVZ GEMMs to 64 rows"
+    )
     parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument(
@@ -130,6 +133,8 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.pad_qkvz and (not args.trace_prefill or args.tp_size != 8):
+        parser.error("--pad-qkvz requires --trace-prefill and TP8")
     if args.trace_prefill:
         if (
             not args.real
@@ -254,7 +259,7 @@ def main():
             engine.collective_rpc("start_qwen4_steps", args=(args.pair_head,))
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
         if observe_prefill:
-            engine.collective_rpc("start_qwen4_prefill", args=(prompt,))
+            engine.collective_rpc("start_qwen4_prefill", args=(prompt, args.pad_qkvz))
         finish_args = ()
         try:
             start = time.perf_counter()
@@ -283,7 +288,7 @@ def main():
             if observe_prefill:
                 engine.collective_rpc("finish_qwen4_prefill", args=finish_args)
         if observe_prefill:
-            summary = summarize_ranks(path, args.tp_size, baseline=iteration == 0)
+            summary = summarize_ranks(path, args.tp_size, baseline=iteration == 0, pad_qkvz=args.pad_qkvz)
             print("PREFILL_DIFF", json.dumps(summary, allow_nan=False), flush=True)
         if args.trace_steps:
             print(f"STEPS_WRITTEN {path}", flush=True)

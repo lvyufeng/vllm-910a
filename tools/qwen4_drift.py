@@ -15,6 +15,10 @@ else:
     from qwen4_trace import _dispatch_owner
 
 
+_PLE_ROWS = ("input", "embedding", "kv_input", "kv", "gate", "conv_input", "output")
+_GDN_LAYERS = {str(i) for i in range(40) if i % 4 != 3}
+
+
 def _digest(tensor):
     return hashlib.blake2b(tensor.reshape(-1).view(torch.uint8).numpy(), digest_size=16).hexdigest()
 
@@ -58,10 +62,43 @@ def _override(stack, instance, name, replacement):
     stack.callback(delattr, instance, name)
 
 
-class _Recorder:
-    """One live request on one TP rank; the transport and model calls are unchanged."""
+def _pad_projection(stack, projection, method_type, sizes):
+    """Change the local matmul shape only. No extra rows reach GDN or the cache."""
+    method = projection.quant_method
+    if (
+        type(method) is not method_type
+        or projection.weight.shape != (1536, 2048)
+        or projection.weight.dtype != torch.float16
+        or projection.bias is not None
+        or projection.tp_size != 8
+        or projection.gather_output
+        or projection.custom_op is not None
+    ):
+        raise ValueError("Expected a plain bias-free FP16 TP8 GDN QKVZ projection")
+    original = method.apply
 
-    def __init__(self, prompt, rank):
+    def padded(layer, x, bias=None):
+        if layer is not projection or bias is not None:
+            raise ValueError("Unexpected QKVZ owner or bias")
+        if x.ndim != 2 or not 1 <= len(x) <= 16 or x.shape[1] != 2048 or x.dtype != torch.float16:
+            raise ValueError("Expected 1..16 FP16 QKVZ input rows of width 2048")
+        expanded = torch.nn.functional.pad(x, (0, 0, 0, 64 - len(x)))
+        result = original(layer, expanded, bias=None)
+        if result.shape != (64, 1536) or result.dtype != x.dtype or result.device != x.device:
+            raise ValueError("Unexpected padded QKVZ output")
+        sizes.append(len(x))
+        return result[: len(x)]
+
+    _override(stack, method, "apply", padded)
+
+
+class _Recorder:
+    """One live request on one TP rank; only an explicit control changes a projection."""
+
+    def __init__(self, prompt, rank, pad_method=None):
+        self.pad_method = pad_method
+        self.padded = {}
+        self.ple_layers = set()
         self.prompt = list(prompt)
         self.rank = rank
         self.records = {}
@@ -99,6 +136,43 @@ class _Recorder:
             self._save("head.logits", scores)
         self.complete = True
 
+    def _observe_ple(self, stack, ple, tag):
+        # Ascend passes the logical [slot, window, channel] view here, after
+        # canonicalizing the cache layout. The dispatcher mutates residual.
+        dispatch = ple._short_conv_dilated_dispatch
+
+        def observed(*, inputs, residual, outer_residual, metadata, conv_state, conv_weights):
+            if (
+                metadata.spec_sequence_masks is not None
+                or metadata.num_prefills + metadata.num_decodes != 1
+                or metadata.num_actual_tokens != len(inputs)
+                or outer_residual is None
+                or conv_state.ndim != 3
+                or conv_state.shape[1:] != (ple.conv_state_len, inputs.shape[1])
+            ):
+                raise ValueError("Expected one unpadded non-speculative PLE request")
+            initial = metadata.has_initial_states_p if metadata.num_prefills else metadata.has_initial_states_d
+            slot = int(metadata.state_indices_tensor[0].item())
+            if not 0 < slot < len(conv_state) or initial is None or bool(initial[0].item()) != (len(self.chunks) > 1):
+                raise ValueError("Unexpected PLE slot or initial history")
+            self._save(tag + "gate", residual)
+            self._save(tag + "conv_input", inputs)
+            # Never inspect an unused slot or an uninitialized first-chunk history.
+            if len(self.chunks) > 1:
+                self._save(tag + "state_in", conv_state[slot])
+            result = dispatch(
+                inputs=inputs,
+                residual=residual,
+                outer_residual=outer_residual,
+                metadata=metadata,
+                conv_state=conv_state,
+                conv_weights=conv_weights,
+            )
+            self._save(tag + "state_out", conv_state[slot])
+            return result
+
+        _override(stack, ple, "_short_conv_dilated_dispatch", observed)
+
     def _layer(self, stack, i, block):
         tag = f"layer.{i}."
 
@@ -126,7 +200,12 @@ class _Recorder:
         stack.enter_context(block.register_forward_pre_hook(start))
         stack.enter_context(block.register_forward_hook(finish))
         if getattr(block, "ple", None) is not None:
-            pre(block.ple, "ple.input")
+            self.ple_layers.add(i)
+            pre(block.ple, "ple.input", "hidden_states")
+            post(block.ple.ple_embedding, "ple.embedding")
+            pre(block.ple.kv_proj, "ple.kv_input")
+            post(block.ple.kv_proj, "ple.kv")
+            self._observe_ple(stack, block.ple, tag + "ple.")
             post(block.ple, "ple.output")
         if hasattr(block, "linear_attn"):
             attn = block.linear_attn
@@ -136,6 +215,11 @@ class _Recorder:
                 else ("in_proj_qkvz", "in_proj_ba")
             )
             output_proj = attn.out_proj
+            if self.pad_method is not None:
+                if "in_proj_qkvz" not in projs:
+                    raise ValueError("The padding control requires a merged GDN QKVZ projection")
+                self.padded[i] = []
+                _pad_projection(stack, attn.in_proj_qkvz, self.pad_method, self.padded[i])
         else:
             attn, projs, output_proj = block.self_attn, ("qkv_proj",), block.self_attn.o_proj
         self.projections[i] = projs
@@ -193,6 +277,8 @@ class _Recorder:
     def collect(self, layers):
         if not self.complete or not self.chunks or sum(self.chunks) != len(self.prompt) or min(self.chunks) < 1:
             raise ValueError("Incomplete or padded prefill")
+        if self.pad_method is not None and (not self.padded or any(v != self.chunks for v in self.padded.values())):
+            raise ValueError("Incomplete padded projection coverage")
         records = {key: value.cpu().contiguous() for key, value in self.records.items()}
         first = 0
         for chunk, size in enumerate(self.chunks):
@@ -207,6 +293,7 @@ class _Recorder:
                 raise ValueError("Unexpected prefill positions")
             for i in range(layers):
                 for field in (
+                    *(f"ple.{name}" for name in _PLE_ROWS if i in self.ple_layers),
                     "attn.input",
                     *self.projections[i],
                     "attn.core",
@@ -224,14 +311,31 @@ class _Recorder:
                     key = f"{chunk}.layer.{i}.{field}"
                     if key not in records or records[key].shape[0] != size:
                         raise ValueError(f"Missing or partial prefill boundary {key}")
+                if i in self.ple_layers:
+                    _check_ple_history(records, chunk, i)
             first += size
         return records
+
+
+def _check_ple_history(records, chunk, layer):
+    prefix = f"{chunk}.layer.{layer}.ple."
+    state = records[prefix + "state_out"]
+    history = torch.zeros_like(state)
+    if chunk:
+        history = records[prefix + "state_in"]
+        previous = records[f"{chunk - 1}.layer.{layer}.ple.state_out"]
+        if history.dtype != previous.dtype or not torch.equal(history, previous):
+            raise ValueError(f"PLE history discontinuity at {prefix}")
+    rows = records[prefix + "conv_input"].to(state.dtype)
+    expected = torch.cat((history, rows))[-len(state) :]
+    if state.dtype != history.dtype or not torch.equal(state, expected):
+        raise ValueError(f"Unexpected PLE state write at {prefix}")
 
 
 class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
-    def start_qwen4_prefill(self, prompt):
+    def start_qwen4_prefill(self, prompt, pad_qkvz=False):
         from vllm.distributed import get_tp_group
 
         if getattr(self, "_prefill_hooks", None) is not None:
@@ -239,8 +343,16 @@ class PrefillWorker:
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
-        recorder = _Recorder(prompt, self.rank)
-        self._prefill_hooks = recorder.attach(model, get_tp_group().device_communicator)
+        method = None
+        if pad_qkvz:
+            from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+            method = AscendUnquantizedLinearMethod
+        recorder = _Recorder(prompt, self.rank, method)
+        with recorder.attach(model, get_tp_group().device_communicator) as hooks:
+            if recorder.ple_layers != {1}:
+                raise ValueError("Expected the Qwen4-35B-A3B PLE at layer 1")
+            self._prefill_hooks = hooks.pop_all()
         self._prefill_recorder = recorder
 
     def finish_qwen4_prefill(self, destination=None):
@@ -256,13 +368,20 @@ class PrefillWorker:
             self._prefill_baseline = current
         path = Path(destination) / f"rank-{self.rank}.json"
         with path.open("x") as out:
-            json.dump({"rank": self.rank, "chunks": recorder.chunks, "rows": rows}, out, allow_nan=False)
+            report = {"rank": self.rank, "chunks": recorder.chunks, "rows": rows, "padded_qkvz": recorder.padded}
+            json.dump(report, out, allow_nan=False)
 
 
-def summarize_ranks(path, tp, *, baseline):
+def summarize_ranks(path, tp, *, baseline, pad_qkvz=False):
     """Require the same observation sites on every rank before ordering differences."""
     reports = [json.loads((path / f"rank-{r}.json").read_text()) for r in range(tp)]
     chunks = reports[0]["chunks"]
+    padded = reports[0].get("padded_qkvz", {})
+    if pad_qkvz:
+        if tp != 8 or set(padded) != _GDN_LAYERS or any(v != chunks for v in padded.values()):
+            raise ValueError("Expected all 30 TP8 GDN projections to process each chunk")
+    elif padded:
+        raise ValueError("Unexpected QKVZ padding in the baseline")
     first, shared, first_route = None, None, None
     first_set_change = None
     changes = reductions = 0
@@ -273,8 +392,9 @@ def summarize_ranks(path, tp, *, baseline):
         ".ngram_context",
         ".query_start_loc",
         ".hidden_states",
-        ".ple.input",
-        ".ple.output",
+        *(f".ple.{name}" for name in _PLE_ROWS),
+        ".ple.state_in",
+        ".ple.state_out",
         ".attn.input",
         ".attn.output",
         ".mlp.input",
@@ -290,6 +410,8 @@ def summarize_ranks(path, tp, *, baseline):
     for rank, report in enumerate(reports):
         if report["rank"] != rank or chunks != report["chunks"]:
             raise ValueError("Inconsistent prefill ranks or chunks")
+        if report.get("padded_qkvz", {}) != padded:
+            raise ValueError("Inconsistent QKVZ padding across ranks")
         rows = report["rows"]
         if not rows or any(("baseline_digest" in row) == baseline for row in rows):
             raise ValueError("Unexpected comparison mode")
@@ -321,6 +443,7 @@ def summarize_ranks(path, tp, *, baseline):
             first = {"ranks": [0], **logits}
     return {
         "chunks": chunks,
+        "padded_qkvz_layers": len(padded),
         "reductions": reductions,
         "changed_sites": changes,
         "first": first,
