@@ -182,6 +182,82 @@ def frozen(inputs, weight, observed, baseline, library, device, *, hc=False, rep
 
 
 @torch.inference_mode()
+def frozen_sites(layers, values, method_type, library):
+    """Recheck only local GEMMs after all TP8 requests and observer hooks have finished."""
+    result = {}
+    count = len(values["0.layer.0.attn.input"])
+
+    def check(name, projection, inputs, observed, shape, *, hc=False):
+        method, weight = projection.quant_method, projection.weight
+        if (
+            type(method) is not method_type
+            or "apply" in vars(method)
+            or projection.bias is not None
+            or projection.custom_op is not None
+            or projection.gather_output
+            or projection.tp_size != (1 if hc else 8)
+            or weight.shape != shape
+            or weight.dtype != (torch.bfloat16 if hc else torch.float16)
+            or not 1 <= count <= 16
+            or inputs.shape != (count, shape[1])
+            or observed.shape != (count, 260 if hc else shape[0])
+            or any(
+                t.device.type != "cpu" or t.dtype != torch.half or not torch.isfinite(t).all()
+                for t in (inputs, observed)
+            )
+        ):
+            raise ValueError(f"Unexpected TP8 projection or frozen operands: {name}")
+        host = weight.detach().to("cpu", copy=True).contiguous()
+        data = dict(source_weight=_digest(host), source_dtype=str(host.dtype), observed=_digest(observed))
+        if hc:
+            active = host[:260].float()
+            if not torch.isfinite(active).all():
+                raise ValueError("Non-finite HC weight")
+            lost = int((active.half().float() != active).sum())
+            if lost:
+                result[name] = dict(**data, input=_digest(inputs), rejected_lossy_values=lost)
+                return
+
+        def baseline(x):
+            y = method.apply(projection, x, bias=None)
+            if y.shape != (count, shape[0]) or y.device != x.device or y.dtype != torch.half:
+                raise ValueError(f"Unexpected frozen baseline output: {name}")
+            return y
+
+        stats = frozen(inputs, host, observed, baseline, library, weight.device, hc=hc)
+        if projection.weight is not weight or _digest(weight.detach().cpu().contiguous()) != data["source_weight"]:
+            raise AssertionError(f"Source projection changed: {name}")
+        result[name] = dict(**data, **stats)
+
+    for i, projection in ((0, layers[0].linear_attn.in_proj_qkvz), (3, layers[3].self_attn.qkv_proj)):
+        tag = f"0.layer.{i}."
+        name = tag + ("in_proj_qkvz" if i == 0 else "qkv_proj")
+        check(name, projection, values[tag + "attn.input"], values[name], (1536, 2048))
+    for i in (0, 1):
+        tag = f"0.layer.{i}.shared."
+        check(
+            tag + "gate_up",
+            layers[i].mlp.shared_expert.gate_up_proj,
+            values[tag + "input"],
+            values[tag + "gate_up"],
+            (128, 2048),
+        )
+    hc = layers[2].attn_hyper_connection
+    if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
+        raise ValueError("Expected 256 down, 4 injection and 12 unused HC columns")
+    tag = "0.layer.2.hc.attn."
+    check(
+        tag + "down_inject",
+        hc.input_mix_weight_down_block_inject,
+        values[tag + "norm"],
+        torch.cat([values[tag + "down"], values[tag + "inject"]], -1),
+        (272, 8192),
+        hc=True,
+    )
+    return result
+
+
+@torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", type=Path, required=True, help="Trusted locally built lib910a_short.so")

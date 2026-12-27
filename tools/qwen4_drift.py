@@ -541,6 +541,19 @@ class PrefillWorker:
             layers, self._prefill_baseline, AscendUnquantizedLinearMethod, fixed_k=fixed_k
         )
 
+    def check_short_cube(self, library):
+        if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
+            raise RuntimeError("Short Cube controls require a completed baseline and no active hooks")
+        from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+        if __package__:
+            from .probe_short_projection_910a import frozen_sites
+        else:
+            from probe_short_projection_910a import frozen_sites
+
+        layers = self.model_runner.get_model().model.layers
+        return self.rank, frozen_sites(layers, self._prefill_baseline, AscendUnquantizedLinearMethod, library)
+
 
 def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     if __package__:

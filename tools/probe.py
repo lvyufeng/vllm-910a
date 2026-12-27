@@ -244,6 +244,9 @@ def main():
         "--check-fixed-k", action="store_true", help="Also compare an explicit FP32 tree with --check-projections"
     )
     parser.add_argument(
+        "--check-short-cube", type=Path, help="After unmodified TP8 prefill: test a trusted local lib910a_short.so"
+    )
+    parser.add_argument(
         "--tree-prefill",
         choices=("shared", "shared-hc"),
         help="Diagnostic only: replace selected GEMMs in layers 0..2 during padded TP8 prefill",
@@ -348,6 +351,24 @@ def main():
         )
     if args.check_fixed_k and not args.check_projections:
         parser.error("--check-fixed-k requires --check-projections")
+    if args.check_short_cube is not None:
+        if (
+            not args.trace_prefill
+            or args.tp_size != 8
+            or args.kv_cache_mib != 256
+            or args.pad_qkvz
+            or args.check_projections
+            or args.tree_prefill
+            or args.interleave_ids
+            or not 2 <= args.repeat <= 4
+            or not 1 <= args.max_num_batched_tokens <= 16
+            or not args.check_short_cube.is_file()
+        ):
+            parser.error(
+                "--check-short-cube needs a trusted library, unmodified TP8 --trace-prefill, "
+                "KV 256 MiB, 2..4 repeats, 1..16 batch slots, no interleaving or other controls"
+            )
+        args.check_short_cube = args.check_short_cube.resolve(strict=True)
     if args.check_projections and (not args.trace_prefill or args.tp_size != 8):
         parser.error("--check-projections requires --trace-prefill and TP8")
     if args.pad_qkvz and (not args.trace_prefill or args.tp_size != 8):
@@ -550,6 +571,13 @@ def main():
             raise RuntimeError("Incomplete fixed projection reports")
         for rank in range(8):
             print("FROZEN_PROJECTIONS", json.dumps(dict(rank=rank, sites=sites[rank]), allow_nan=False), flush=True)
+    if args.check_short_cube:
+        replies = engine.collective_rpc("check_short_cube", args=(str(args.check_short_cube),))
+        sites = dict(replies)
+        if len(replies) != 8 or set(sites) != set(range(8)):
+            raise RuntimeError("Incomplete short Cube projection reports")
+        for rank in range(8):
+            print("FROZEN_CUBE", json.dumps(dict(rank=rank, sites=sites[rank]), allow_nan=False), flush=True)
     if args.verify_ri_gdn:
         replies = engine.collective_rpc("verify_gdn_replays", args=(gdn_plans,))
         stats = check_gdn_replays(replies, gdn_plans, args.tp_size)

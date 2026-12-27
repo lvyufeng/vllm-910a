@@ -1,11 +1,14 @@
 """Check tiled ordering independently of CANN and reject unsafe projection controls."""
 
+import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tools import probe_short_projection_910a as probe
+from tools import probe as driver, probe_short_projection_910a as probe
+from tools.qwen4_drift import PrefillWorker
 from tools.short_projection_910a import exact_hc_weight, pack
 
 
@@ -99,3 +102,122 @@ def test_compare_to_original_rounding_and_repeatability_separately():
     samples[:, 0, 1] = float("nan")
     with pytest.raises(ValueError, match="invalid"):
         probe.check_results(samples, samples.half(), controls, x, w)
+
+
+def test_frozen_sites_use_first_chunk_and_skip_only_lossy_hc(monkeypatch):
+    class Method:
+        def apply(self, projection, x, bias=None):
+            assert bias is None and x.shape == (2, projection.weight.shape[1])
+            return x.new_full((2, len(projection.weight)), projection.tag)
+
+    def layer(width, tag, hc=False):
+        weight = torch.ones(width, 8192 if hc else 2048, dtype=torch.bfloat16 if hc else torch.half)
+        return SimpleNamespace(
+            weight=weight,
+            quant_method=Method(),
+            tag=tag,
+            bias=None,
+            custom_op=None,
+            gather_output=False,
+            tp_size=1 if hc else 8,
+        )
+
+    def data(n, tag):
+        return torch.full((2, n), tag, dtype=torch.half)
+
+    layers = [SimpleNamespace() for _ in range(4)]
+    layers[0].linear_attn = SimpleNamespace(in_proj_qkvz=layer(1536, 10))
+    layers[3].self_attn = SimpleNamespace(qkv_proj=layer(1536, 13))
+    values = {
+        "0.layer.0.attn.input": data(2048, 0),
+        "0.layer.0.in_proj_qkvz": data(1536, 10),
+        "0.layer.3.attn.input": data(2048, 3),
+        "0.layer.3.qkv_proj": data(1536, 13),
+        "0.layer.2.hc.attn.norm": data(8192, 2),
+        "0.layer.2.hc.attn.down": data(256, 12),
+        "0.layer.2.hc.attn.inject": data(4, 12),
+        "1.layer.0.attn.input": data(2048, -5),
+    }
+    for i in (0, 1):
+        layers[i].mlp = SimpleNamespace(shared_expert=SimpleNamespace(gate_up_proj=layer(128, 20 + i)))
+        values[f"0.layer.{i}.shared.input"] = data(2048, 10 + i)
+        values[f"0.layer.{i}.shared.gate_up"] = data(128, 20 + i)
+    down = layer(272, 12, True)
+    down.weight[260:] = float("nan")
+    layers[2].attn_hyper_connection = SimpleNamespace(
+        hc_lowrank=256, hc_count=4, pad_size=12, input_mix_weight_down_block_inject=down
+    )
+    calls = []
+
+    def frozen(x, w, y, original, library, device, *, hc):
+        assert library == "test.so" and device.type == "cpu"
+        assert torch.equal(original(x)[:, : y.shape[1]], y)
+        assert (w.dtype == torch.bfloat16) == hc and (y.shape[1] == 260) == hc
+        calls.append(x[0, 0].item())
+        return {"input": probe._digest(x)}
+
+    monkeypatch.setattr(probe, "frozen", frozen)
+    results = probe.frozen_sites(layers, values, Method, "test.so")
+    assert len(results) == 5 and calls == [0, 3, 10, 11, 2]
+    assert results["0.layer.3.qkv_proj"]["observed"] == probe._digest(data(1536, 13))
+    calls.clear()
+    down.weight[:2, 0] = 2**-25
+    results = probe.frozen_sites(layers, values, Method, "test.so")
+    assert results["0.layer.2.hc.attn.down_inject"]["rejected_lossy_values"] == 2
+    assert calls == [0, 3, 10, 11]
+    layers[0].linear_attn.in_proj_qkvz.quant_method.apply = object()
+    with pytest.raises(ValueError, match="in_proj_qkvz"):
+        probe.frozen_sites(layers, values, Method, "test.so")
+
+
+def test_short_probe_requires_removed_hooks_and_completed_baseline():
+    worker = PrefillWorker()
+    with pytest.raises(RuntimeError, match="completed baseline"):
+        worker.check_short_cube("unused.so")
+    worker._prefill_hooks, worker._prefill_baseline = object(), {"saved": True}
+    with pytest.raises(RuntimeError, match="active hooks"):
+        worker.check_short_cube("unused.so")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--pad-qkvz"],
+        ["--check-projections"],
+        ["--tp-size", "4"],
+        ["--repeat", "5"],
+        ["--interleave-ids", "42"],
+        ["--max-num-batched-tokens", "17"],
+        ["--kv-cache-mib", "64"],
+    ],
+)
+def test_short_probe_rejects_mixed_controls_before_startup(tmp_path, monkeypatch, capsys, extra):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"architectures": ["Qwen4ExpForCausalLM"]}))
+    trace = tmp_path / "unused"
+    monkeypatch.setenv("VLLM_ASCEND_910A", "1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "probe",
+            "--model",
+            str(tmp_path),
+            "--real",
+            "--trace-prefill",
+            str(trace),
+            "--check-short-cube",
+            str(config),
+            "--repeat",
+            "2",
+            "--max-tokens",
+            "1",
+            "--kv-cache-mib",
+            "256",
+            *extra,
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        driver.main()
+    assert exc.value.code == 2 and "--check-short-cube needs" in capsys.readouterr().err
+    assert not trace.exists()

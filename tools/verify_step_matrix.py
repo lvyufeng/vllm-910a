@@ -46,6 +46,7 @@ def member_name(args):
                 args.pad_qkvz,
                 args.check_projections,
                 args.check_fixed_k,
+                args.check_short_cube,
                 args.tree_prefill,
             )
         )

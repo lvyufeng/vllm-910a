@@ -83,6 +83,7 @@ def arguments(root, name):
         pad_qkvz=False,
         check_projections=False,
         check_fixed_k=False,
+        check_short_cube=None,
         tree_prefill=None,
     )
 
@@ -201,7 +202,14 @@ def test_cross_check_step_evidence(monkeypatch, field):
 
 
 @pytest.mark.parametrize(
-    "flag", [["--logprobs", "5"], ["--repeat", "2"], ["--int8-moe", "dummy.so"], ["--verify-ri-gdn"]]
+    "flag",
+    [
+        ["--logprobs", "5"],
+        ["--repeat", "2"],
+        ["--int8-moe", "dummy.so"],
+        ["--verify-ri-gdn"],
+        ["--check-short-cube", "dummy.so"],
+    ],
 )
 def test_matrix_member_rejects_contaminated_runs_before_engine(tmp_path, monkeypatch, capsys, flag):
     (tmp_path / "config.json").write_text(json.dumps({"architectures": ["Qwen4ExpForCausalLM"]}))
