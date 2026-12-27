@@ -42,6 +42,7 @@ def copy_bundle(stage, runtime, cfg):
         "probe_hc_910a",
         "probe_projection_910a",
         "short_projection_910a",
+        "audit_hc_weights_910a",
         "probe_short_projection_910a",
         "probe_gdn_910a",
         "probe_gdn_graph_910a",
