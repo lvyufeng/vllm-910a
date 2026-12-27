@@ -99,6 +99,7 @@ def main():
     parser.add_argument("--pd-role", choices=("producer", "consumer"), help="Test a local V1 N-1 handoff")
     parser.add_argument("--pd-dir", type=Path, help="Trusted private transfer directory, fresh for each pair")
     parser.add_argument("--int8-head", type=Path, help="Trusted local 910A head library; eager AR only")
+    parser.add_argument("--pair-head", action="store_true", help="Replay FP16 on the exact INT8 hidden rows")
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -126,6 +127,8 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.pair_head and not (args.int8_head and args.trace_steps):
+        parser.error("--pair-head requires --int8-head and --trace-steps")
     if args.int8_head:
         if not args.real or args.init_only or args.mtp or args.pd_role or args.trace:
             parser.error("--int8-head requires real AR generation without PD or --trace")
@@ -206,7 +209,7 @@ def main():
         if args.trace and iteration == 0:
             engine.collective_rpc("start_qwen4_trace")
         if args.trace_steps:
-            engine.collective_rpc("start_qwen4_steps")
+            engine.collective_rpc("start_qwen4_steps", args=(args.pair_head,))
         finish_args = ()
         try:
             start = time.perf_counter()

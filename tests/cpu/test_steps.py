@@ -267,3 +267,88 @@ def test_restores_instance_override_after_sampler_exception():
     worker.rank = 1
     worker.start_qwen4_steps()
     assert runner.sample is fail
+
+
+class PairProcessor(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.projection_hook = object()
+        self.calls = []
+
+    def forward(self, hidden):
+        self.calls.append((self.projection_hook is not None, hidden.data_ptr()))
+        if self.projection_hook is None:
+            # The reference disagrees after prefill but cannot feed the sampler.
+            scores = hidden.half()
+            scores[:, 7] = scores[:, 3] * 2
+            return scores
+        return hidden.clone()
+
+
+def paired_worker(rank):
+    worker = Worker()
+    worker.rank = rank
+    processor = worker.model_runner.model.logits_processor = PairProcessor()
+    worker._int8_projection = processor.projection_hook
+    worker.start_qwen4_steps(pair_head=True)
+    return worker, processor
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_pair_forces_int8_history_and_clips_uncommitted_rows(tmp_path, rank):
+    worker, processor = paired_worker(rank)
+    runner = worker.model_runner
+    for ids, predicted in [(PROMPT[:2], 9), (PROMPT[2:], 3), ([3], 4), ([4], 5)]:
+        step(runner, ids, [predicted])
+        active, replay, outside = processor.calls[-3:]
+        assert active[0] and not replay[0] and active[1] == replay[1]
+        assert outside[0] and not processor._forward_hooks
+        assert processor.projection_hook is worker._int8_projection
+    assert len(processor.calls) == 12
+    assert runner.req_states.all_token_ids.gpu[0, :6].tolist() == PROMPT + [3, 4, 5]
+    path = tmp_path / "paired.safetensors"
+    worker.finish_qwen4_steps(str(path), PROMPT, [3, 4])
+    assert worker._reference_rows is None and "sample" not in vars(runner)
+    if rank:
+        assert not list(tmp_path.iterdir())
+        return
+    ref, actual = load_file(path.with_suffix(".fp16.safetensors")), load_file(path)
+    assert ref["input_ids"].tolist() == actual["input_ids"].tolist() == PROMPT + [3]
+    assert ref["tokens"].tolist() == [7, 4] and actual["tokens"].tolist() == [3, 4]
+    assert len(compare(ref, actual)["steps"]) == 2
+    assert json.loads(path.with_suffix(".json").read_text())["paired_top1_agree"] == 1
+
+
+def test_reference_forward_failure_restores_projection():
+    worker, processor = paired_worker(0)
+    forward = processor.forward
+
+    def fail_reference(hidden):
+        if processor.projection_hook is None:
+            raise RuntimeError("reference failed")
+        return forward(hidden)
+
+    processor.forward = fail_reference
+    with pytest.raises(RuntimeError, match="reference failed"):
+        step(worker.model_runner, PROMPT, [3])
+    worker.finish_qwen4_steps()
+    assert processor.projection_hook is worker._int8_projection
+    assert not processor._forward_hooks and "sample" not in vars(worker.model_runner)
+
+
+@pytest.mark.parametrize("malformed", ["missing", "duplicate", "nonfinite", "wrong-width"])
+def test_malformed_paired_reference_not_saved(tmp_path, malformed):
+    worker, _ = paired_worker(0)
+    step(worker.model_runner, PROMPT, [3])
+    rows = worker._reference_rows
+    if malformed == "missing":
+        rows.clear()
+    elif malformed == "duplicate":
+        rows.append(rows[0])
+    elif malformed == "nonfinite":
+        rows[0][0, 0] = float("nan")
+    else:
+        rows[0] = rows[0][:, :-1]
+    with pytest.raises(ValueError, match="FP16"):
+        worker.finish_qwen4_steps(str(tmp_path / "bad.safetensors"), PROMPT, [3])
+    assert not list(tmp_path.iterdir())

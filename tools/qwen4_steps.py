@@ -6,7 +6,7 @@ This intentionally synchronizes the device and must not be used for timing.
 """
 
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import torch
@@ -137,8 +137,46 @@ def checked_trace(records, prompt, tokens, metrics=None, cached=0):
     return report, tensors
 
 
+def _reference_hook(projection, rows):
+    """Replay on all TP ranks, keeping gathered FP16 scores only on rank zero."""
+
+    def pair(module, args, kwargs, logits):
+        if module.projection_hook is not projection:
+            raise RuntimeError("INT8 projection changed during paired trace")
+        module.projection_hook = None
+        try:
+            # Direct forward bypasses this hook and the sampler's observer.
+            # Only the original INT8 result goes back to the sampler.
+            reference = module.forward(*args, **kwargs)
+        finally:
+            module.projection_hook = projection
+        if rows is not None:
+            if reference is None or reference.ndim != 2 or reference.shape != logits.shape:
+                raise ValueError("FP16 and INT8 projection shapes disagree")
+            rows.append(reference.detach().to(device="cpu", dtype=torch.float32, copy=True))
+
+    return pair
+
+
+def _paired_trace(rows, report, actual):
+    """FP16 predictions forced onto INT8 history for the comparator's exact mode."""
+    events = report["steps"]
+    if len(rows) != len(events) + report["extra_worker_steps"]:
+        raise ValueError("Missing or duplicate FP16 projections")
+    visible = []
+    for i, event in enumerate(events):
+        if len(rows[i]) != len(event["indices"]) or event["drafts"]:
+            raise ValueError(f"Unexpected paired AR rows at step {i}")
+        if event["visible"]:
+            visible.append(rows[i][: event["visible"]])
+    logits = torch.cat(visible)
+    if logits.shape != actual["logits"].shape or not torch.isfinite(logits).all():
+        raise ValueError("Invalid FP16 reference logits")
+    return {**actual, "tokens": logits.argmax(-1), "logits": logits}
+
+
 class StepWorker:
-    """vLLM worker extension. Instance overrides last only for one generate()."""
+    """Observers last one generate(); an optional INT8 head lasts the engine."""
 
     def enable_int8_projection(self, library, tp):
         from int8_head_910a import install_projection
@@ -149,20 +187,27 @@ class StepWorker:
     def int8_projection_counts(self):
         return self.rank, self._int8_projection.rows
 
-    def start_qwen4_steps(self):
-        if self.rank != 0:
+    def start_qwen4_steps(self, pair_head=False):
+        if self.rank != 0 and not pair_head:
             return
         if getattr(self, "_step_hooks", None) is not None:
             raise RuntimeError("Step observer already active")
         runner = self.model_runner
         original, post = runner.sample, runner.postprocess_sampled
         records = self._step_records = []
+        self._reference_rows = [] if pair_head and self.rank == 0 else None
+        if pair_head:
+            processor = runner.get_model().logits_processor
+            pair = _reference_hook(self._int8_projection, self._reference_rows)
 
         def sample(*args, **kwargs):
-            batch = args[1] if len(args) > 1 else kwargs["input_batch"]
-            result, record = _observe_sample(runner, batch, original, args, kwargs)
-            records.append(record)
-            return result
+            with processor.register_forward_hook(pair, with_kwargs=True) if pair_head else nullcontext():
+                if self.rank != 0:
+                    return original(*args, **kwargs)
+                batch = args[1] if len(args) > 1 else kwargs["input_batch"]
+                result, record = _observe_sample(runner, batch, original, args, kwargs)
+                records.append(record)
+                return result
 
         def update(*args, **kwargs):
             result = post(*args, **kwargs)
@@ -171,7 +216,10 @@ class StepWorker:
             return result
 
         with ExitStack() as stack:
-            for name, fn in (("sample", sample), ("postprocess_sampled", update)):
+            overrides = {"sample": sample}
+            if self.rank == 0:
+                overrides["postprocess_sampled"] = update
+            for name, fn in overrides.items():
                 if name in vars(runner):
                     stack.callback(setattr, runner, name, vars(runner)[name])
                 else:
@@ -180,17 +228,23 @@ class StepWorker:
             self._step_hooks = stack.pop_all()
 
     def finish_qwen4_steps(self, destination=None, prompt=None, tokens=None, metrics=None, cached=0):
-        if self.rank != 0 or getattr(self, "_step_hooks", None) is None:
+        if getattr(self, "_step_hooks", None) is None:
             return
         self._step_hooks.close()
         self._step_hooks = None
         records, self._step_records = self._step_records, []
-        if destination is None:
+        rows, self._reference_rows = self._reference_rows, None
+        if destination is None or self.rank != 0:
             return
         from safetensors.torch import save
 
         report, tensors = checked_trace(records, prompt, tokens, metrics, cached)
         path = Path(destination)
+        if rows is not None:
+            reference = _paired_trace(rows, report, tensors)
+            report["paired_top1_agree"] = int((reference["tokens"] == tensors["tokens"]).sum())
+            with path.with_suffix(".fp16.safetensors").open("xb") as f:
+                f.write(save(reference))
         with path.with_suffix(".json").open("x") as f:
             json.dump(report, f, indent=2, allow_nan=False)
         with path.open("xb") as f:
