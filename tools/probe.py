@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Short, trusted local Qwen4Exp probe for the assembled 910A runtime."""
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+
+def check_output(completion, count, check_logprobs):
+    tokens = list(completion.token_ids)
+    if len(tokens) != count or completion.finish_reason != "length":
+        raise RuntimeError(f"Unexpected result: {tokens}, finish_reason={completion.finish_reason}")
+    if check_logprobs:
+        if not completion.logprobs or len(completion.logprobs) != len(tokens):
+            raise RuntimeError("Missing token log probabilities")
+        for token, row in zip(tokens, completion.logprobs, strict=True):
+            scores = {idx: entry.logprob for idx, entry in row.items()}
+            if (
+                not all(map(math.isfinite, scores.values()))
+                or token not in scores
+                or scores[token] != max(scores.values())
+            ):
+                raise RuntimeError(f"Non-finite or inconsistent greedy scores: {scores}")
+            print("TOP_LOGPROBS", json.dumps(scores), flush=True)
+    return tokens
+
+
+def request_sequence(prompt, repeats, interleave):
+    """Insert a control request before the last repeat (A, A, B, A for 3)."""
+    if repeats < 1 or (interleave is not None and (repeats < 2 or prompt == interleave)):
+        raise ValueError("interleaving requires at least two repeats and a distinct prompt")
+    for run in range(repeats):
+        if interleave is not None and run == repeats - 1:
+            yield interleave
+        yield prompt
+
+
+def mtp_counters(metrics):
+    """Read scalar scheduler counters, not the number of generated tokens."""
+    values = {}
+    for metric in metrics:
+        key = metric.name.removeprefix("vllm:spec_decode_num_")
+        if key in ("draft_tokens", "verified_tokens", "accepted_tokens") and key != metric.name:
+            values[key] = values.get(key, 0) + metric.value
+    if len(values) != 3:
+        raise RuntimeError(f"Missing MTP scheduler counters: {values}")
+    return values
+
+
+def mtp_delta(before, after):
+    delta = {key: after[key] - value for key, value in before.items()}
+    verified, accepted = delta["verified_tokens"], delta["accepted_tokens"]
+    if not 0 <= accepted <= verified <= delta["draft_tokens"] or not verified:
+        raise RuntimeError(f"Expected actual k=1 verification, got {delta}")
+    return {**delta, "rejected_tokens": verified - accepted}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, required=True, help="Trusted Qwen4Exp text checkpoint directory")
+    parser.add_argument("--tp-size", type=int, choices=(4, 8), default=8)
+    parser.add_argument("--real", action="store_true", help="Load checkpoint weights instead of dummy weights")
+    parser.add_argument("--init-only", action="store_true")
+    parser.add_argument("--mtp", action="store_true", help="Enable vLLM's greedy k=1 MTP and check draft counters")
+    parser.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
+    parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
+    parser.add_argument("--max-tokens", type=int, default=2)
+    parser.add_argument(
+        "--logprobs", type=int, choices=range(1, 21), help="Check and print top-k log probabilities"
+    )
+    parser.add_argument("--repeat", type=int, default=1, help="Repeat on one engine, without prefix caching")
+    parser.add_argument("--interleave-ids", nargs="+", type=int, help="Run another prompt before the last repeat")
+    parser.add_argument("--kv-cache-mib", type=int, help="Override the per-rank KV budget for cache scaling checks")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16)
+    args = parser.parse_args()
+    if not (args.model / "config.json").is_file():
+        parser.error("--model must be a local directory containing config.json")
+    config = json.loads((args.model / "config.json").read_text())
+    if config.get("architectures") != ["Qwen4ExpForCausalLM"]:
+        parser.error("expected Qwen4ExpForCausalLM; use prepare_qwen4_text_config.py")
+    if os.environ.get("VLLM_ASCEND_910A") != "1":
+        parser.error("set VLLM_ASCEND_910A=1 before importing vLLM")
+    max_prompt = max(len(args.prompt_ids), len(args.interleave_ids or []))
+    if args.repeat < 1 or args.max_tokens < 1 or max_prompt + args.max_tokens > 128:
+        parser.error("use positive repeat/token counts and at most 128 tokens total")
+    if args.interleave_ids and (args.init_only or args.repeat < 2 or args.interleave_ids == args.prompt_ids):
+        parser.error("--interleave-ids requires generation, at least two repeats and a distinct prompt")
+    if args.kv_cache_mib is not None and args.kv_cache_mib <= 0:
+        parser.error("--kv-cache-mib must be positive")
+    if args.mtp and (args.trace or args.max_tokens < 2 or args.max_num_batched_tokens < 2):
+        parser.error("--mtp requires at least two tokens, two batch slots and no --trace")
+    if args.trace:
+        if args.init_only or not args.real or len(args.prompt_ids) > args.max_num_batched_tokens:
+            parser.error("--trace requires --real and one unchunked prompt")
+        args.trace = args.trace.absolute()
+        if (
+            args.trace.suffix != ".safetensors"
+            or args.trace.exists()
+            or args.trace.is_symlink()
+            or args.trace.with_suffix(".profile.txt").exists()
+        ):
+            parser.error("provide a new .safetensors filename for the trace")
+    from check_environment import check
+
+    check()
+    import vllm
+
+    load_format = "safetensors" if args.real else "dummy"
+    spec_config = {"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True} if args.mtp else None
+    engine = vllm.LLM(
+        model=str(args.model),
+        tensor_parallel_size=args.tp_size,
+        enforce_eager=True,
+        dtype="float16",
+        trust_remote_code=True,
+        load_format=load_format,
+        max_model_len=128,
+        max_num_batched_tokens=args.max_num_batched_tokens,
+        max_num_seqs=1,
+        gpu_memory_utilization=0.5 if args.tp_size == 8 else 0.8,
+        **({"kv_cache_memory_bytes": args.kv_cache_mib << 20} if args.kv_cache_mib else {}),
+        enable_prefix_caching=False,
+        speculative_config=spec_config,
+        disable_log_stats=not args.mtp,
+        **({"worker_extension_cls": "qwen4_trace.ProbeWorker"} if args.trace else {}),
+    )
+    print(f"LLM_CREATED weights={load_format}", flush=True)
+    if args.init_only:
+        return
+    params = vllm.SamplingParams(max_tokens=args.max_tokens, temperature=0, ignore_eos=True, logprobs=args.logprobs)
+    for iteration, prompt in enumerate(request_sequence(args.prompt_ids, args.repeat, args.interleave_ids)):
+        print(f"REQUEST run={iteration + 1} prompt_ids={prompt}", flush=True)
+        if args.mtp:
+            before = mtp_counters(engine.get_metrics())
+        if args.trace and iteration == 0:
+            engine.collective_rpc("start_qwen4_trace")
+        start = time.perf_counter()
+        result = engine.generate([{"prompt_token_ids": prompt}], params, use_tqdm=False)
+        elapsed = time.perf_counter() - start
+        tokens = check_output(result[0].outputs[0], args.max_tokens, args.logprobs)
+        if args.mtp:
+            print("MTP_STATS", json.dumps(mtp_delta(before, mtp_counters(engine.get_metrics()))), flush=True)
+        if args.trace and iteration == 0:
+            engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))
+            print(f"TRACE_WRITTEN {args.trace}", flush=True)
+        label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
+        print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
