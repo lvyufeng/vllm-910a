@@ -13,7 +13,7 @@
 | [PD 交接诊断](docs/pd.md) | TP4→TP4，单机先后启动，V1 混合缓存、私有文件 | 短样本逐字节回读及 8 个输出 ID 对齐；不是网络传输或常驻服务 |
 | [INT8 输出头](docs/int8-head.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数 | 同输入有翻转；[单开或与专家联合均未加速](docs/validation.md#tp8-eager-32-token-离线测速) |
 | [路由专家 W8A8](docs/int8-moe.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数及共享专家 | 40 层同路由对照通过；[32 token 暖机吞吐低于 FP16](docs/validation.md#tp8-eager-32-token-离线测速) |
-| [图接口诊断](docs/graph.md) | 单卡固定形状，显式 model-RI 回放 | 原生捕获失败；已验证本地专家，未启用整模图 |
+| [图接口诊断](docs/graph.md) | 单卡及 TP8 真实请求，第 0 层路由专家显式 model-RI 回放 | 192 次分卡回放与同输入 eager INT8 逐位一致；原生捕获失败，未启用整模图 |
 | 长上下文 | 尚无新版整模验收 | 旧栈性能不可套用 |
 
 详见[真机记录](docs/validation.md)与[版本记录](CHANGELOG.md)。

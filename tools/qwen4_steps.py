@@ -187,10 +187,29 @@ class StepWorker:
     def int8_projection_counts(self):
         return self.rank, self._int8_projection.rows
 
-    def enable_int8_experts(self, library, pair):
+    def enable_int8_experts(self, library, pair, verify_ri=False):
         from int8_experts_910a import install_experts
 
+        if verify_ri and getattr(self, "_ri_moe", None) is not None:
+            raise RuntimeError("RI expert replay is already enabled")
+        replay_type = None
+        if verify_ri:
+            from probe_graph_910a import VerifiedExpertReplay
+
+            replay_type = VerifiedExpertReplay
         self._int8_experts = install_experts(self.model_runner.get_model(), library, pair)
+        if replay_type is not None:
+            call = self._int8_experts[0]
+            original = call.op
+            replay = replay_type(original)
+            call.op = replay
+            self._ri_moe = {
+                "call": call,
+                "original": original,
+                "replay": replay,
+                "released": False,
+                "evidence": None,
+            }
         return self.rank, len(self._int8_experts)
 
     def int8_expert_counts(self):
@@ -199,7 +218,50 @@ class StepWorker:
         if calls[0].reference is not None:
             worst = min(range(len(calls)), key=lambda i: calls[i].min_cosine)
             stats.update(layer=worst, min_cosine=calls[worst].min_cosine, max_abs=max(c.max_abs for c in calls))
+        ri = getattr(self, "_ri_moe", None)
+        if ri is not None:
+            stats["ri"] = ri["replay"].stats()
         return self.rank, stats
+
+    def _release_ri_moe(self, source):
+        state = getattr(self, "_ri_moe", None)
+        if state is None:
+            return None
+        if state["released"]:
+            evidence = dict(state["evidence"] or {})
+            evidence.update(already=True, source=source)
+            return evidence
+        call, original, replay = state["call"], state["original"], state["replay"]
+        if call.op is not replay and not (state.get("restoring") and call.op is original):
+            raise RuntimeError("RI expert replay lost ownership of layer 0 op; refusing to restore")
+        call.op = original
+        state["restoring"] = True
+        replay.close()
+        state["released"] = True
+        evidence = {
+            "rank": self.rank,
+            "layer": 0,
+            "source": source,
+            "restored": call.op is original,
+            "closed": True,
+            "already": False,
+        }
+        state["evidence"] = evidence
+        print(
+            f"RI_MOE_CLOSE source={source} rank={self.rank} layer=0 "
+            f"restored={evidence['restored']} closed=True already=False",
+            flush=True,
+        )
+        return evidence
+
+    def release_ri_moe(self):
+        evidence = self._release_ri_moe("rpc")
+        return self.rank, evidence if evidence is not None else {"enabled": False}
+
+    def destroy_worker_extension(self):
+        state = getattr(self, "_ri_moe", None)
+        if state is not None and not state["released"]:
+            self._release_ri_moe("shutdown")
 
     def start_qwen4_steps(self, pair_head=False):
         if self.rank != 0 and not pair_head:

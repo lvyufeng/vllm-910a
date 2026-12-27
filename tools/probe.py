@@ -77,6 +77,108 @@ def check_pd_hit(result, expected):
         raise RuntimeError(f"Expected {expected} external tokens, got {result.num_cached_tokens}")
 
 
+_RI_STATS_KEYS = frozenset(("rows", "replays", "graphs", "route_changes", "by_rows"))
+_RI_FORBIDDEN = (
+    "int8_head",
+    "pair_head",
+    "pair_moe",
+    "pd_role",
+    "pd_dir",
+    "mtp",
+    "trace",
+    "trace_steps",
+    "trace_prefill",
+    "pad_qkvz",
+)
+
+
+def verify_ri_moe_error(args):
+    """Reject combinations that the eager one-layer expert replay cannot cover."""
+    if not getattr(args, "verify_ri_moe", False):
+        return None
+    if not args.int8_moe:
+        return "--verify-ri-moe requires --int8-moe"
+    if os.environ.get("TASK_QUEUE_ENABLE") != "0":
+        return "--verify-ri-moe requires TASK_QUEUE_ENABLE=0"
+    if not 1 <= args.max_num_batched_tokens <= 16:
+        return "--verify-ri-moe requires --max-num-batched-tokens in 1..16"
+    prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+    if any(not 1 <= len(prompt) <= args.max_num_batched_tokens for prompt in prompts):
+        return "--verify-ri-moe requires every prompt to fit the 1..16 row batch budget"
+    if args.repeat < 2:
+        return "--verify-ri-moe requires --repeat >= 2"
+    if any(getattr(args, name, None) for name in _RI_FORBIDDEN):
+        return "--verify-ri-moe requires no INT8 head, pair flags, PD, MTP or tracing"
+    return None
+
+
+def check_ri_stats(stats, ranks, previous=None):
+    """Validate per-request replay counters on every rank and return the common stats."""
+    if set(stats) != set(range(ranks)):
+        raise RuntimeError(f"RI expert stats missing ranks: {sorted(stats)}")
+    common = None
+    for rank in range(ranks):
+        entry = stats[rank]
+        ri = entry.get("ri") if isinstance(entry, dict) else None
+        if not isinstance(ri, dict) or set(ri) != _RI_STATS_KEYS:
+            raise RuntimeError(f"Missing RI expert stats on rank {rank}: {ri}")
+        rows, replays, graphs, changes = (ri[name] for name in ("rows", "replays", "graphs", "route_changes"))
+        if any(type(value) is not int for value in (rows, replays, graphs, changes)):
+            raise RuntimeError(f"Non-integer RI expert counters on rank {rank}: {ri}")
+        if rows < 1 or replays < 1 or graphs < 1 or not 0 <= changes <= replays:
+            raise RuntimeError(f"Implausible RI expert counters on rank {rank}: {ri}")
+        by_rows = ri["by_rows"]
+        if not isinstance(by_rows, dict) or not by_rows:
+            raise RuntimeError(f"Missing RI expert row shapes on rank {rank}: {by_rows}")
+        counts = {}
+        for key, count in by_rows.items():
+            if (
+                not isinstance(key, str)
+                or not key.isdigit()
+                or str(int(key)) != key
+                or not 1 <= int(key) <= 16
+                or type(count) is not int
+                or count < 1
+            ):
+                raise RuntimeError(f"Invalid RI expert row shape on rank {rank}: {key}={count}")
+            counts[int(key)] = count
+        if sum(counts.values()) != replays or sum(n * count for n, count in counts.items()) != rows:
+            raise RuntimeError(f"Inconsistent RI expert row counts on rank {rank}: {ri}")
+        if graphs != len(counts):
+            raise RuntimeError(f"RI expert graph count does not match row shapes on rank {rank}: {ri}")
+        layer_rows = entry.get("rows")
+        if not isinstance(layer_rows, list) or len(layer_rows) != 40 or layer_rows[0] != rows:
+            raise RuntimeError(f"RI expert rows disagree with layer 0 eager rows on rank {rank}: {ri}")
+        if common is None:
+            common = ri
+        elif ri != common:
+            raise RuntimeError("RI expert stats differ across TP ranks")
+    if previous is not None:
+        if any(common[name] < previous[name] for name in ("rows", "replays", "graphs", "route_changes")):
+            raise RuntimeError(f"RI expert counters went backwards: {previous} -> {common}")
+        before = {int(key): count for key, count in previous["by_rows"].items()}
+        current = {int(key): count for key, count in common["by_rows"].items()}
+        if any(current.get(n, 0) < count for n, count in before.items()):
+            raise RuntimeError(f"RI expert row shape counts went backwards: {before} -> {current}")
+        if common["rows"] <= previous["rows"] or common["replays"] <= previous["replays"]:
+            raise RuntimeError("RI expert replay did not advance during the request")
+    return common
+
+
+def check_ri_route_change(ri):
+    if ri is None or ri["route_changes"] < 1:
+        raise RuntimeError(f"RI expert replay observed no routing change: {ri}")
+
+
+def check_ri_release(replies, ranks):
+    expected = {
+        rank: dict(rank=rank, layer=0, source="rpc", restored=True, closed=True, already=False) for rank in range(ranks)
+    }
+    if len(replies) != ranks or dict(replies) != expected:
+        raise RuntimeError(f"Incomplete RI expert cleanup: {replies}")
+    return dict(replies)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Trusted Qwen4Exp text checkpoint directory")
@@ -106,6 +208,9 @@ def main():
     parser.add_argument("--pair-head", action="store_true", help="Replay FP16 on the exact INT8 hidden rows")
     parser.add_argument("--int8-moe", type=Path, help="Trusted local 910A expert library; TP8 eager AR only")
     parser.add_argument("--pair-moe", action="store_true", help="Compare local expert outputs before TP reduction")
+    parser.add_argument(
+        "--verify-ri-moe", action="store_true", help="Verify layer 0 experts through explicit model-RI replay"
+    )
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -123,6 +228,9 @@ def main():
         parser.error("--kv-cache-mib must be positive")
     if args.mtp and (args.trace or args.max_tokens < 2 or args.max_num_batched_tokens < 2):
         parser.error("--mtp requires at least two tokens, two batch slots and no --trace")
+    ri_error = verify_ri_moe_error(args)
+    if ri_error:
+        parser.error(ri_error)
     cached = 0
     if args.pd_role or args.pd_dir:
         try:
@@ -233,13 +341,15 @@ def main():
         return
     if args.int8_moe:
         start = time.perf_counter()
-        layers = dict(
-            engine.collective_rpc("enable_int8_experts", args=(str(args.int8_moe.resolve()), args.pair_moe))
-        )
+        expert_args = (str(args.int8_moe.resolve()), args.pair_moe)
+        if args.verify_ri_moe:
+            expert_args += (True,)
+        layers = dict(engine.collective_rpc("enable_int8_experts", args=expert_args))
         if layers != dict.fromkeys(range(8), 40):
             raise RuntimeError(f"Incomplete INT8 expert installation: {layers}")
         print(f"INT8_MOE_READY {layers} pack_s={time.perf_counter() - start:.3f}", flush=True)
         previous_moe = 0
+        previous_ri = None
     if args.int8_head:
         widths = dict(
             engine.collective_rpc("enable_int8_projection", args=(str(args.int8_head.resolve()), args.tp_size))
@@ -301,6 +411,9 @@ def main():
                 raise RuntimeError(f"Inconsistent INT8 expert coverage: {previous_moe} -> {totals}")
             previous_moe = min(totals)
             print("INT8_MOE_STATS", json.dumps(stats, allow_nan=False), flush=True)
+            if args.verify_ri_moe:
+                previous_ri = check_ri_stats(stats, args.tp_size, previous_ri)
+                print("RI_MOE_STATS", json.dumps(previous_ri, allow_nan=False), flush=True)
         if args.int8_head:
             counts = dict(engine.collective_rpc("int8_projection_counts"))
             if counts.keys() != previous.keys() or any(counts[r] - previous[r] < len(tokens) for r in counts):
@@ -312,6 +425,11 @@ def main():
             print(f"TRACE_WRITTEN {args.trace}", flush=True)
         label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
+    if args.verify_ri_moe:
+        released = check_ri_release(engine.collective_rpc("release_ri_moe"), args.tp_size)
+        print("RI_MOE_RELEASED", json.dumps(released, sort_keys=True, allow_nan=False), flush=True)
+        check_ri_route_change(previous_ri)
+        print("RI_MOE_OK", json.dumps(previous_ri, sort_keys=True, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":
