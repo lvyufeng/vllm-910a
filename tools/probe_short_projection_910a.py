@@ -13,10 +13,10 @@ from safetensors import safe_open
 
 if __package__:
     from .probe_projection_910a import _digest, _summarize, load_projection
-    from .short_projection_910a import ShortProjection, exact_hc_weight, pack
+    from .short_projection_910a import ShortProjection, exact_hc_weight, pack, scaled_hc_weight
 else:
     from probe_projection_910a import _digest, _summarize, load_projection
-    from short_projection_910a import ShortProjection, exact_hc_weight, pack
+    from short_projection_910a import ShortProjection, exact_hc_weight, pack, scaled_hc_weight
 
 
 def shard_qkv(q, k, v, rank):
@@ -129,7 +129,7 @@ def time_us(fn, stream, iters):
 
 
 @torch.inference_mode()
-def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=None):
+def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=None, inverse=None):
     width = op.n if width is None else width
     if (
         not 1 <= len(host) <= 16
@@ -145,16 +145,34 @@ def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=
         or (observed is not None and (observed.shape != (len(host), width) or observed.dtype != torch.half))
     ):
         raise ValueError("Invalid frozen projection comparison")
+    ref_weight = weight[:width]
+    if inverse is not None:
+        if (
+            inverse.device.type != "cpu"
+            or inverse.dtype != torch.float32
+            or inverse.shape != (op.n,)
+            or (op.n, op.k, width) != (272, 8192, 260)
+            or not torch.isfinite(inverse).all()
+            or (inverse <= 0).any()
+        ):
+            raise ValueError("Invalid HC inverse scales")
+        ref_weight = ref_weight.float() * inverse[:width, None]
+        inverse = inverse.to(op.device, copy=True)
+
+    def project(x):
+        y = op(x)
+        return y if inverse is None else y.mul_(inverse)
+
     x = host.contiguous().to(op.device, copy=True)
     controls = [baseline(x) for _ in range(repeats)]
-    raw = [op(x) for _ in range(repeats)]
+    raw = [project(x) for _ in range(repeats)]
     rounded = [v.half() for v in raw]
 
     def collect(batch):
         return torch.stack([v.detach().cpu()[:, :width] for v in batch])
 
     scores = collect(raw)
-    report = check_results(scores, collect(rounded), collect(controls), host, weight[:width], observed)
+    report = check_results(scores, collect(rounded), collect(controls), host, ref_weight, observed)
     report.update(
         input=_digest(host.contiguous()),
         weight=_digest(weight.contiguous()),
@@ -165,7 +183,7 @@ def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=
         repeats=repeats,
         iters=iters,
         baseline_us=time_us(lambda: baseline(x), op.stream, iters),
-        cube_us=time_us(lambda: op(x).half(), op.stream, iters),
+        cube_us=time_us(lambda: project(x).half(), op.stream, iters),
     )
     if _digest(x.cpu()) != report["input"] or not torch.equal(op.weight.cpu(), pack(weight)):
         raise AssertionError("Projection operands changed")
@@ -182,7 +200,7 @@ def frozen(inputs, weight, observed, baseline, library, device, *, hc=False, rep
 
 
 @torch.inference_mode()
-def frozen_sites(layers, values, method_type, library):
+def frozen_sites(layers, values, method_type, library, *, scale_hc=False):
     """Recheck only local GEMMs after all TP8 requests and observer hooks have finished."""
     result = {}
     count = len(values["0.layer.0.attn.input"])
@@ -214,7 +232,7 @@ def frozen_sites(layers, values, method_type, library):
             if not torch.isfinite(active).all():
                 raise ValueError("Non-finite HC weight")
             lost = int((active.half().float() != active).sum())
-            if lost:
+            if lost and not scale_hc:
                 result[name] = dict(**data, input=_digest(inputs), rejected_lossy_values=lost)
                 return
 
@@ -224,7 +242,15 @@ def frozen_sites(layers, values, method_type, library):
                 raise ValueError(f"Unexpected frozen baseline output: {name}")
             return y
 
-        stats = frozen(inputs, host, observed, baseline, library, weight.device, hc=hc)
+        if hc and scale_hc:
+            scaled, inverse, shift = scaled_hc_weight(host)
+            op = ShortProjection(scaled, library, weight.device)
+            stats, _ = measure(op, inputs, scaled, baseline, 64, 20, observed=observed, width=260, inverse=inverse)
+            data.update(
+                direct_loss=lost, shift_range=[int(shift.min()), int(shift.max())], inverse=_digest(inverse)
+            )
+        else:
+            stats = frozen(inputs, host, observed, baseline, library, weight.device, hc=hc)
         if projection.weight is not weight or _digest(weight.detach().cpu().contiguous()) != data["source_weight"]:
             raise AssertionError(f"Source projection changed: {name}")
         result[name] = dict(**data, **stats)

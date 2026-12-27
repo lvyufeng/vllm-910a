@@ -33,6 +33,40 @@ def exact_hc_weight(weight):
     return torch.nn.functional.pad(half, (0, 0, 0, 12))
 
 
+def scaled_hc_weight(weight):
+    """Use the smallest nonnegative shift making every live value normal in FP16.
+
+    Reject the site if any row fails. Never read alignment padding or clip a
+    coefficient. The inverse is applied to the FP32 accumulator, not FP16.
+    """
+    if weight.device.type != "cpu" or weight.dtype != torch.bfloat16 or weight.shape != (272, 8192):
+        raise ValueError("Expected a merged CPU BF16 HC weight")
+    source = weight[:260].detach().float()
+    if not torch.isfinite(source).all():
+        raise ValueError("Non-finite HC coefficients")
+    magnitude = source.abs()
+    smallest = magnitude.masked_fill(magnitude == 0, float("inf")).amin(1)
+    # frexp(2**-14) = (0.5, -13). All-zero rows require no scaling.
+    smallest.masked_fill_(smallest.isinf(), 1.0)
+    shift = (-13 - torch.frexp(smallest).exponent).clamp_min(0)
+    if shift.max() > 24:
+        raise ValueError("HC scaling beyond the supported exponent range")
+    scaled = torch.ldexp(source, shift[:, None]).half()
+    inverse = torch.ldexp(torch.ones_like(smallest), -shift)
+    restored = scaled.float() * inverse[:, None]
+    if (
+        not torch.isfinite(scaled).all()
+        or ((source != 0) & (scaled.abs() < torch.finfo(torch.float16).tiny)).any()
+        or not torch.equal(restored.view(torch.int32), source.view(torch.int32))
+    ):
+        raise ValueError("HC row cannot be scaled losslessly to normal FP16")
+    return (
+        torch.nn.functional.pad(scaled, (0, 0, 0, 12)),
+        torch.nn.functional.pad(inverse, (0, 12), value=1.0),
+        shift,
+    )
+
+
 @cache
 def _load(path):
     lib = ct.CDLL(str(path))

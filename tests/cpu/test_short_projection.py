@@ -64,6 +64,39 @@ def test_no_lossy_narrowing_or_use_of_hc_alignment_lanes():
         exact_hc_weight(w.half())
 
 
+def test_normal_hc_scaling_preserves_bits_and_unscales_before_cast():
+    w = torch.zeros((272, 8192), dtype=torch.bfloat16)
+    w[260:] = float("nan")
+    w[0, :3] = torch.tensor([1.0, 2**-26, -0.0])
+    w[1, :2] = torch.tensor([0.5, -(2**-15)])
+    w[2, 0] = 2**-14
+    original = w.view(torch.int16).clone()
+    scaled, inverse, shift = probe.scaled_hc_weight(w)
+    assert torch.equal(original, w.view(torch.int16))
+    assert shift[:4].tolist() == [12, 1, 0, 0]
+    assert inverse.shape == (272,) and inverse.dtype == torch.float32
+    assert inverse[260:].eq(1).all() and not scaled[260:].count_nonzero()
+    assert scaled[scaled != 0].abs().min() == torch.finfo(torch.float16).tiny
+    restored = scaled.float() * inverse[:, None]
+    assert torch.equal(restored[:260].view(torch.int32), w[:260].float().view(torch.int32))
+    x = torch.zeros(1, 8192, dtype=torch.half)
+    x[0, 0] = 32  # The scaled accumulator would overflow if cast before restoration.
+    expected = (x.float() @ restored.T).half()
+    stats, scores = probe.measure(Tiled(scaled), x, scaled, lambda _: expected, 2, 1, width=260, inverse=inverse)
+    assert scores[0, 0] == 32 and stats["max_abs_fp32"] == 0
+    for bad in (inverse[:260], -inverse, inverse.half(), inverse * float("nan")):
+        with pytest.raises(ValueError, match="inverse scales"):
+            probe.measure(Tiled(scaled), x, scaled, lambda _: expected, 2, 1, width=260, inverse=bad)
+
+
+@pytest.mark.parametrize("small", [float("inf"), float("nan"), 2**-40, 2**-33])
+def test_normal_hc_scaling_does_not_clip_or_split_an_unsafe_row(small):
+    w = torch.ones(272, 8192, dtype=torch.bfloat16)
+    w[259, -1] = small
+    with pytest.raises(ValueError, match="HC"):
+        probe.scaled_hc_weight(w)
+
+
 def test_qsa_kv_replicas_and_gate_sharding():
     q = torch.arange(8).half().repeat_interleave(1024)[:, None].expand(-1, 2048)
     k = torch.arange(2).half().repeat_interleave(256)[:, None].expand(-1, 2048)
@@ -165,6 +198,12 @@ def test_frozen_sites_use_first_chunk_and_skip_only_lossy_hc(monkeypatch):
     results = probe.frozen_sites(layers, values, Method, "test.so")
     assert results["0.layer.2.hc.attn.down_inject"]["rejected_lossy_values"] == 2
     assert calls == [0, 3, 10, 11]
+    monkeypatch.setattr(probe, "ShortProjection", lambda w, lib, device: Tiled(w))
+    result = probe.frozen_sites(layers, values, Method, "test.so", scale_hc=True)["0.layer.2.hc.attn.down_inject"]
+    assert result["direct_loss"] == 2 and result["shift_range"] == [0, 11]
+    assert result["source_dtype"] == "torch.bfloat16" and result["live_columns"] == 260
+    assert result["source_weight"] == results["0.layer.2.hc.attn.down_inject"]["source_weight"]
+    assert result["fp32_variants"] == result["cube"]["variants"] == 1
     layers[0].linear_attn.in_proj_qkvz.quant_method.apply = object()
     with pytest.raises(ValueError, match="in_proj_qkvz"):
         probe.frozen_sites(layers, values, Method, "test.so")

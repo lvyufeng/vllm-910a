@@ -84,6 +84,7 @@ def arguments(root, name):
         check_projections=False,
         check_fixed_k=False,
         check_short_cube=None,
+        scale_short_hc=False,
         tree_prefill=None,
     )
 
@@ -209,6 +210,7 @@ def test_cross_check_step_evidence(monkeypatch, field):
         ["--int8-moe", "dummy.so"],
         ["--verify-ri-gdn"],
         ["--check-short-cube", "dummy.so"],
+        ["--scale-short-hc"],
     ],
 )
 def test_matrix_member_rejects_contaminated_runs_before_engine(tmp_path, monkeypatch, capsys, flag):
