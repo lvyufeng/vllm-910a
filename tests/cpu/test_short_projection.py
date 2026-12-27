@@ -9,7 +9,7 @@ import torch
 
 from tools import probe as driver, probe_short_projection_910a as probe
 from tools.qwen4_drift import PrefillWorker
-from tools.short_projection_910a import exact_hc_weight, pack
+from tools.short_projection_910a import banded_hc_weight, exact_hc_weight, pack, restore_hc
 
 
 class Tiled:
@@ -95,6 +95,58 @@ def test_normal_hc_scaling_does_not_clip_or_split_an_unsafe_row(small):
     w[259, -1] = small
     with pytest.raises(ValueError, match="HC"):
         probe.scaled_hc_weight(w)
+
+
+def test_spare_lane_matrix_product_combines_before_rounding():
+    w = torch.zeros((272, 8192), dtype=torch.bfloat16)
+    w[260:] = float("nan")
+    w[69, :4] = torch.tensor([1, -1, 2**-33, 2**-15])
+    w[259, :4] = torch.tensor([1, -1, -(2**-32), 2**-14])
+    before = w.view(torch.int16).clone()
+    encoded, inverse, shift, split = banded_hc_weight(w)
+    assert split == (69, 259) and shift[260:262].tolist() == [19, 18]
+    assert not encoded[262:].count_nonzero() and encoded[259, 3] != 0
+    assert torch.equal(w.view(torch.int16), before)
+    x = torch.zeros(2, 8192, dtype=torch.half)
+    x[0, :4] = torch.tensor([1, 1, 4096, 2])
+    x[1, :4] = torch.tensor([2048, 2048, 0, 8192])
+    ref = (x.double() @ w[:260].double().T).float()
+    op = Tiled(encoded)
+    partial = op(x)
+    assert partial[1, 260].half().isinf()
+    result = restore_hc(partial.clone(), inverse, split)
+    assert torch.equal(result[:, :260], ref) and not result[:, 260:].count_nonzero()
+    stats, first = probe.measure(
+        op, x, encoded, lambda _: ref.half(), 2, 1, width=260, inverse=inverse, split=split
+    )
+    assert torch.equal(first, ref) and stats["partial_max_abs"] == 0
+    assert stats["merged_fp32_changes"] == stats["merged_fp16_changes"] == 3
+    assert stats["auxiliary_nonzero"] == 3 and stats["split_rows"] == [69, 259]
+    wrong = first.clone()
+    wrong[:, 69] = 0
+    with pytest.raises(AssertionError, match="merge"):
+        probe._check_bands(partial, wrong, x, encoded, inverse, split)
+    partial[:, 260] = 0
+    with pytest.raises(AssertionError, match="partial products"):
+        probe._check_bands(partial, first, x, encoded, inverse, split)
+
+
+def test_spare_lane_capacity_and_rejections():
+    w = torch.ones(272, 8192, dtype=torch.bfloat16)
+    direct, inv, _, split = banded_hc_weight(w)
+    assert split == () and not direct[260:].count_nonzero()
+    w[:12, 1] = 2**-32
+    assert banded_hc_weight(w)[3] == tuple(range(12))
+    w[12, 1] = 2**-32
+    with pytest.raises(ValueError, match="spare"):
+        banded_hc_weight(w)
+    w[:13, 1] = 1
+    w[0, 0] = 2**17
+    with pytest.raises(ValueError, match="losslessly"):
+        banded_hc_weight(w)
+    for mapping in [(260,), (-1,), (0, 0), (False,), tuple(range(13))]:
+        with pytest.raises(ValueError, match="lane map"):
+            restore_hc(torch.zeros(2, 272), inv, mapping)
 
 
 def test_qsa_kv_replicas_and_gate_sharding():
@@ -204,6 +256,17 @@ def test_frozen_sites_use_first_chunk_and_skip_only_lossy_hc(monkeypatch):
     assert result["source_dtype"] == "torch.bfloat16" and result["live_columns"] == 260
     assert result["source_weight"] == results["0.layer.2.hc.attn.down_inject"]["source_weight"]
     assert result["fp32_variants"] == result["cube"]["variants"] == 1
+    other = layer(272, 13, True)
+    layers[3].mlp_hyper_connection = SimpleNamespace(
+        hc_lowrank=256, hc_count=4, pad_size=12, input_mix_weight_down_block_inject=other
+    )
+    for name, n in [("norm", 8192), ("down", 256), ("inject", 4)]:
+        values["0.layer.3.hc.mlp." + name] = data(n, 1 if name == "norm" else 13)
+    with pytest.raises(ValueError, match="outlier"):
+        probe.frozen_sites(layers, values, Method, "test.so", scale_hc=True, band_hc=True)
+    other.weight[69, :2] = torch.tensor([2**-33, 2**-15])
+    reports = probe.frozen_sites(layers, values, Method, "test.so", scale_hc=True, band_hc=True)
+    assert len(reports) == 6 and reports["0.layer.3.hc.mlp.down_inject"]["split_rows"] == [69]
     layers[0].linear_attn.in_proj_qkvz.quant_method.apply = object()
     with pytest.raises(ValueError, match="in_proj_qkvz"):
         probe.frozen_sites(layers, values, Method, "test.so")

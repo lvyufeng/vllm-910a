@@ -48,6 +48,7 @@ def member_name(args):
                 args.check_fixed_k,
                 args.check_short_cube,
                 args.scale_short_hc,
+                args.band_short_hc,
                 args.tree_prefill,
             )
         )

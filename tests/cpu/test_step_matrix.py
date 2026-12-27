@@ -85,6 +85,7 @@ def arguments(root, name):
         check_fixed_k=False,
         check_short_cube=None,
         scale_short_hc=False,
+        band_short_hc=False,
         tree_prefill=None,
     )
 
@@ -211,6 +212,7 @@ def test_cross_check_step_evidence(monkeypatch, field):
         ["--verify-ri-gdn"],
         ["--check-short-cube", "dummy.so"],
         ["--scale-short-hc"],
+        ["--band-short-hc"],
     ],
 )
 def test_matrix_member_rejects_contaminated_runs_before_engine(tmp_path, monkeypatch, capsys, flag):

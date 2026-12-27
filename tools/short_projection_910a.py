@@ -33,17 +33,16 @@ def exact_hc_weight(weight):
     return torch.nn.functional.pad(half, (0, 0, 0, 12))
 
 
-def scaled_hc_weight(weight):
-    """Use the smallest nonnegative shift making every live value normal in FP16.
-
-    Reject the site if any row fails. Never read alignment padding or clip a
-    coefficient. The inverse is applied to the FP32 accumulator, not FP16.
-    """
+def _hc_source(weight):
     if weight.device.type != "cpu" or weight.dtype != torch.bfloat16 or weight.shape != (272, 8192):
         raise ValueError("Expected a merged CPU BF16 HC weight")
     source = weight[:260].detach().float()
     if not torch.isfinite(source).all():
         raise ValueError("Non-finite HC coefficients")
+    return source
+
+
+def _shifts(source):
     magnitude = source.abs()
     smallest = magnitude.masked_fill(magnitude == 0, float("inf")).amin(1)
     # frexp(2**-14) = (0.5, -13). All-zero rows require no scaling.
@@ -51,8 +50,13 @@ def scaled_hc_weight(weight):
     shift = (-13 - torch.frexp(smallest).exponent).clamp_min(0)
     if shift.max() > 24:
         raise ValueError("HC scaling beyond the supported exponent range")
+    return shift
+
+
+def _encode_normal(source):
+    shift = _shifts(source)
     scaled = torch.ldexp(source, shift[:, None]).half()
-    inverse = torch.ldexp(torch.ones_like(smallest), -shift)
+    inverse = torch.ldexp(source.new_ones(len(source)), -shift)
     restored = scaled.float() * inverse[:, None]
     if (
         not torch.isfinite(scaled).all()
@@ -60,11 +64,60 @@ def scaled_hc_weight(weight):
         or not torch.equal(restored.view(torch.int32), source.view(torch.int32))
     ):
         raise ValueError("HC row cannot be scaled losslessly to normal FP16")
+    return scaled, inverse, shift
+
+
+def scaled_hc_weight(weight):
+    """Strict single-band encoding: reject the site if any live row fails."""
+    scaled, inverse, shift = _encode_normal(_hc_source(weight))
     return (
         torch.nn.functional.pad(scaled, (0, 0, 0, 12)),
         torch.nn.functional.pad(inverse, (0, 12), value=1.0),
         shift,
     )
+
+
+def banded_hc_weight(weight):
+    """Use at most 12 spare output lanes for rows that overflow after scaling."""
+    source = _hc_source(weight)
+    largest = torch.ldexp(source.abs().amax(1), _shifts(source))
+    split = tuple((largest > torch.finfo(torch.half).max).nonzero().flatten().tolist())
+    if len(split) > 12:
+        raise ValueError("Not enough spare HC output lanes")
+    extended = torch.nn.functional.pad(source, (0, 0, 0, 12))
+    for lane, row in enumerate(split, 260):
+        small = source[row].abs() < torch.finfo(torch.half).tiny
+        extended[lane] = source[row].masked_fill(~small, 0)
+        extended[row].masked_fill_(small, 0)
+    scaled, inverse, shift = _encode_normal(extended)
+    restored = scaled.float() * inverse[:, None]
+    for lane, row in enumerate(split, 260):
+        restored[row].add_(restored[lane])
+    if not torch.equal(restored[:260], source):
+        raise AssertionError("Combined HC coefficients changed")
+    return scaled, inverse, shift, split
+
+
+def restore_hc(scores, inverse, split):
+    """Undo both scales in FP32, combine the two products, then clear spare outputs."""
+    if (
+        scores.ndim != 2
+        or scores.shape[1] != 272
+        or scores.dtype != torch.float32
+        or inverse.device != scores.device
+        or inverse.dtype != torch.float32
+        or inverse.shape != (272,)
+        or len(split) > 12
+        or len(set(split)) != len(split)
+        or any(type(i) is not int or not 0 <= i < 260 for i in split)
+    ):
+        raise ValueError("Invalid HC partial products or lane map")
+    scores.mul_(inverse)
+    if split:
+        for lane, row in enumerate(split, 260):
+            scores[:, row].add_(scores[:, lane])
+        scores[:, 260:].zero_()
+    return scores
 
 
 @cache

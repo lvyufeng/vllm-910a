@@ -13,9 +13,11 @@ from safetensors import safe_open
 
 if __package__:
     from .probe_projection_910a import _digest, _summarize, load_projection
+    from .short_projection_910a import banded_hc_weight, restore_hc
     from .short_projection_910a import ShortProjection, exact_hc_weight, pack, scaled_hc_weight
 else:
     from probe_projection_910a import _digest, _summarize, load_projection
+    from short_projection_910a import banded_hc_weight, restore_hc
     from short_projection_910a import ShortProjection, exact_hc_weight, pack, scaled_hc_weight
 
 
@@ -128,8 +130,31 @@ def time_us(fn, stream, iters):
     return round(statistics.median(times), 2)
 
 
+def _check_bands(raw, merged, host, weight, inverse, split):
+    """Independently check both partial products and the FP32 merge, even if FP16 hides it."""
+    cols = [*split, *range(260, 260 + len(split))]
+    partials = raw[:, cols] * inverse[cols]
+    decoded = weight[cols].double() * inverse[cols, None].double()
+    ref = host.double() @ decoded.T
+    error = (ref - partials.double()).abs()
+    bound = 2e-5 * (host.double().abs() @ decoded.abs().T) + 1e-7
+    if not torch.isfinite(partials).all() or (error > bound).any():
+        raise AssertionError("Bad HC partial products")
+    first, second = partials.chunk(2, dim=1)
+    combined = first + second
+    if not torch.equal(merged[:, split].view(torch.int32), combined.view(torch.int32)):
+        raise AssertionError("Device HC merge differs from FP32 addition")
+    return dict(
+        split_rows=list(split),
+        partial_max_abs=float(error.max()),
+        auxiliary_nonzero=int(second.count_nonzero()),
+        merged_fp32_changes=int((combined != first).sum()),
+        merged_fp16_changes=int((combined.half() != first.half()).sum()),
+    )
+
+
 @torch.inference_mode()
-def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=None, inverse=None):
+def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=None, inverse=None, split=()):
     width = op.n if width is None else width
     if (
         not 1 <= len(host) <= 16
@@ -146,6 +171,9 @@ def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=
     ):
         raise ValueError("Invalid frozen projection comparison")
     ref_weight = weight[:width]
+    if split and inverse is None:
+        raise ValueError("HC partial products require inverse scales")
+    host_inverse = inverse
     if inverse is not None:
         if (
             inverse.device.type != "cpu"
@@ -157,11 +185,17 @@ def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=
         ):
             raise ValueError("Invalid HC inverse scales")
         ref_weight = ref_weight.float() * inverse[:width, None]
+        for lane, row in enumerate(split, 260):
+            ref_weight[row].add_(weight[lane].float() * inverse[lane])
         inverse = inverse.to(op.device, copy=True)
+
+    snapshot = []
 
     def project(x):
         y = op(x)
-        return y if inverse is None else y.mul_(inverse)
+        if split and not snapshot:
+            snapshot.append(y.clone())
+        return y if inverse is None else restore_hc(y, inverse, split)
 
     x = host.contiguous().to(op.device, copy=True)
     controls = [baseline(x) for _ in range(repeats)]
@@ -173,6 +207,10 @@ def measure(op, host, weight, baseline, repeats, iters, *, observed=None, width=
 
     scores = collect(raw)
     report = check_results(scores, collect(rounded), collect(controls), host, ref_weight, observed)
+    if split:
+        if any(t.cpu()[:, width:].count_nonzero() for t in raw):
+            raise AssertionError("Nonzero HC alignment output after merge")
+        report.update(_check_bands(snapshot[0].cpu(), scores[0], host, weight, host_inverse, split))
     report.update(
         input=_digest(host.contiguous()),
         weight=_digest(weight.contiguous()),
@@ -200,12 +238,14 @@ def frozen(inputs, weight, observed, baseline, library, device, *, hc=False, rep
 
 
 @torch.inference_mode()
-def frozen_sites(layers, values, method_type, library, *, scale_hc=False):
+def frozen_sites(layers, values, method_type, library, *, scale_hc=False, band_hc=False):
     """Recheck only local GEMMs after all TP8 requests and observer hooks have finished."""
+    if band_hc and not scale_hc:
+        raise ValueError("Banded HC requires the scaled HC control")
     result = {}
     count = len(values["0.layer.0.attn.input"])
 
-    def check(name, projection, inputs, observed, shape, *, hc=False):
+    def check(name, projection, inputs, observed, shape, *, hc=False, banded=False):
         method, weight = projection.quant_method, projection.weight
         if (
             type(method) is not method_type
@@ -243,9 +283,18 @@ def frozen_sites(layers, values, method_type, library, *, scale_hc=False):
             return y
 
         if hc and scale_hc:
-            scaled, inverse, shift = scaled_hc_weight(host)
+            if banded:
+                scaled, inverse, shift, split = banded_hc_weight(host)
+                if split != (69,):
+                    raise ValueError("Expected the audited Qwen4 layer 3 MLP HC outlier at row 69")
+                shift = shift[:261]
+            else:
+                scaled, inverse, shift = scaled_hc_weight(host)
+                split = ()
             op = ShortProjection(scaled, library, weight.device)
-            stats, _ = measure(op, inputs, scaled, baseline, 64, 20, observed=observed, width=260, inverse=inverse)
+            stats, _ = measure(
+                op, inputs, scaled, baseline, 64, 20, observed=observed, width=260, inverse=inverse, split=split
+            )
             data.update(
                 direct_loss=lost, shift_range=[int(shift.min()), int(shift.max())], inverse=_digest(inverse)
             )
@@ -268,18 +317,20 @@ def frozen_sites(layers, values, method_type, library, *, scale_hc=False):
             values[tag + "gate_up"],
             (128, 2048),
         )
-    hc = layers[2].attn_hyper_connection
-    if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
-        raise ValueError("Expected 256 down, 4 injection and 12 unused HC columns")
-    tag = "0.layer.2.hc.attn."
-    check(
-        tag + "down_inject",
-        hc.input_mix_weight_down_block_inject,
-        values[tag + "norm"],
-        torch.cat([values[tag + "down"], values[tag + "inject"]], -1),
-        (272, 8192),
-        hc=True,
-    )
+    for i, branch in [(2, "attn"), (3, "mlp")] if band_hc else [(2, "attn")]:
+        hc = getattr(layers[i], branch + "_hyper_connection")
+        if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
+            raise ValueError("Expected 256 down, 4 injection and 12 unused HC columns")
+        tag = f"0.layer.{i}.hc.{branch}."
+        check(
+            tag + "down_inject",
+            hc.input_mix_weight_down_block_inject,
+            values[tag + "norm"],
+            torch.cat([values[tag + "down"], values[tag + "inject"]], -1),
+            (272, 8192),
+            hc=True,
+            banded=i == 3,
+        )
     return result
 
 

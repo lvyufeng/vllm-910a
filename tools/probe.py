@@ -250,6 +250,9 @@ def main():
         "--scale-short-hc", action="store_true", help="Test exact row scaling at the frozen HC site only"
     )
     parser.add_argument(
+        "--band-short-hc", action="store_true", help="Also check the frozen layer 3 MLP HC split product"
+    )
+    parser.add_argument(
         "--tree-prefill",
         choices=("shared", "shared-hc"),
         help="Diagnostic only: replace selected GEMMs in layers 0..2 during padded TP8 prefill",
@@ -356,6 +359,8 @@ def main():
         parser.error("--check-fixed-k requires --check-projections")
     if args.scale_short_hc and not args.check_short_cube:
         parser.error("--scale-short-hc requires --check-short-cube")
+    if args.band_short_hc and not args.scale_short_hc:
+        parser.error("--band-short-hc requires --scale-short-hc")
     if args.check_short_cube is not None:
         if (
             not args.trace_prefill
@@ -577,7 +582,9 @@ def main():
         for rank in range(8):
             print("FROZEN_PROJECTIONS", json.dumps(dict(rank=rank, sites=sites[rank]), allow_nan=False), flush=True)
     if args.check_short_cube:
-        replies = engine.collective_rpc("check_short_cube", args=(str(args.check_short_cube), args.scale_short_hc))
+        replies = engine.collective_rpc(
+            "check_short_cube", args=(str(args.check_short_cube), args.scale_short_hc, args.band_short_hc)
+        )
         sites = dict(replies)
         if len(replies) != 8 or set(sites) != set(range(8)):
             raise RuntimeError("Incomplete short Cube projection reports")
