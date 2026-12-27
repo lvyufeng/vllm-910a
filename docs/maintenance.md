@@ -8,6 +8,10 @@
 4. 构建器直接读取固定插件 `setup.py` 的静态 entry points，借用已适配的纯 Python 硬件映射生成 `_build_info.py`。不运行上游安装器或安装 A2 原生扩展。`0.0.0+g…` 是私有导入根内用于插件发现的元数据版本；真实插件基线认完整 commit。不要把输出目录当作 pip 环境。
 5. 新参数只在 `tools/launch.py` 的允许列表中声明。`profiles/` 是数据，不可 `source`，不存模型路径、设备选择或命令。本地覆盖放入被忽略的 `profiles/local/`，安装包不复制它。未验证档位放 `profiles/experimental/`。
 
+## 取回本项目的新版本
+
+`./update.sh` 只在已有跟踪分支、工作树干净的源码仓执行 `git pull --no-rebase --ff-only`，不会猜测或添加远端，不会改动已安装前缀。没有跟踪分支的本地开发仓会明确拒绝。更新后仍需在新目录重新构建、验证和安装；直接启动旧构建不会自动获取新补丁。
+
 ## 升级上游
 
 - 先开本地维护分支。单独修改 `PROJECT_RELEASE.env` 的 wheel URL、版本、摘要或插件 commit 和对应归档摘要；逐个审查上游变更。不要把按 `main` 打包的 tar.gz 摘要当成按 commit 打包的摘要。

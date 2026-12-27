@@ -9,7 +9,7 @@ if [[ $# -gt 1 || ( $# -eq 1 && $1 != --assembled ) ]]; then
 fi
 export OMP_NUM_THREADS=1 PYTHON=${PYTHON:-python3}
 unset LATEST_ASCEND_ROOT VLLM_910A_RUNTIME VLLM_910A_DEPS
-for f in build.sh run.sh install.sh launcher.sh docker/ascend910a/build-image.sh tools/check-release.sh; do
+for f in build.sh run.sh install.sh launcher.sh update.sh docker/ascend910a/build-image.sh tools/check-release.sh; do
     bash -n "$f"
 done
 ./build.sh --check

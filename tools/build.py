@@ -93,7 +93,8 @@ def unpack(wheel, plugin, stage, cfg):
     # for vllm-rs and the NUMA wrapper, without installing console scripts.
     with zipfile.ZipFile(wheel) as z:
         for m in z.infolist():
-            if m.is_dir():
+            # The wheel's RECORD no longer describes the patched import root.
+            if m.is_dir() or m.filename == f"vllm-{cfg['VLLM_VERSION']}.dist-info/RECORD":
                 continue
             if not m.filename.startswith(("vllm/", f"vllm-{cfg['VLLM_VERSION']}.dist-info/")):
                 raise ValueError(f"Unsupported wheel layout: {m.filename}")
@@ -215,10 +216,6 @@ def plugin_metadata(stage, cfg, setup, license_text):
     with (info / "entry_points.txt").open("w") as f:
         for group, lines in groups.items():
             print(f"[{group}]", *lines, "", sep="\n", file=f)
-    # This is a private import root, not a pip installation. Do not keep
-    # the original wheel's now-stale hashes or permit pip uninstall here.
-    original_record = stage / f"vllm-{cfg['VLLM_VERSION']}.dist-info/RECORD"
-    original_record.unlink()
 
 
 def inventory(stage):
