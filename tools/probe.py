@@ -58,6 +58,25 @@ def mtp_delta(before, after):
     return {**delta, "rejected_tokens": verified - accepted}
 
 
+def pd_request(args):
+    """Accept the same complete prompt for P, D and monolithic control."""
+    if not args.pd_role or not args.pd_dir:
+        raise ValueError("--pd-role and --pd-dir must be used together")
+    if not args.real or args.init_only or args.mtp or args.trace or args.repeat != 1 or args.interleave_ids:
+        raise ValueError("PD needs one real AR request without interleaving or layer tracing")
+    if not 2 <= len(args.prompt_ids) <= args.max_num_batched_tokens or not args.kv_cache_mib:
+        raise ValueError("PD needs a complete prompt of 2..batch_budget tokens and --kv-cache-mib")
+    if args.pd_role == "producer":
+        # D consumes the original Nth token, not this diagnostic prediction.
+        return args.prompt_ids[:-1], 1
+    return args.prompt_ids, args.max_tokens
+
+
+def check_pd_hit(result, expected):
+    if result.num_cached_tokens != expected:
+        raise RuntimeError(f"Expected {expected} external tokens, got {result.num_cached_tokens}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="Trusted Qwen4Exp text checkpoint directory")
@@ -77,6 +96,8 @@ def main():
     parser.add_argument("--interleave-ids", nargs="+", type=int, help="Run another prompt before the last repeat")
     parser.add_argument("--kv-cache-mib", type=int, help="Override the per-rank KV budget for cache scaling checks")
     parser.add_argument("--max-num-batched-tokens", type=int, default=16)
+    parser.add_argument("--pd-role", choices=("producer", "consumer"), help="Test a local V1 N-1 handoff")
+    parser.add_argument("--pd-dir", type=Path, help="Trusted private transfer directory, fresh for each pair")
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -94,6 +115,15 @@ def main():
         parser.error("--kv-cache-mib must be positive")
     if args.mtp and (args.trace or args.max_tokens < 2 or args.max_num_batched_tokens < 2):
         parser.error("--mtp requires at least two tokens, two batch slots and no --trace")
+    cached = 0
+    if args.pd_role or args.pd_dir:
+        try:
+            args.prompt_ids, args.max_tokens = pd_request(args)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.pd_role == "consumer":
+            cached = len(args.prompt_ids) - 1
+        args.pd_dir = args.pd_dir.absolute()
     extension = None
     if args.trace_steps:
         if args.init_only or not args.real:
@@ -119,6 +149,15 @@ def main():
     check()
     import vllm
 
+    transfer = {}
+    if args.pd_role:
+        from pd_connector_910a import make_kv_transfer_config, wait_for_handoff
+
+        transfer["kv_transfer_config"] = make_kv_transfer_config(
+            str(args.pd_dir), producer=args.pd_role == "producer"
+        )
+        if cached:
+            wait_for_handoff(str(args.pd_dir), args.prompt_ids[:-1], args.tp_size)
     if args.trace_steps:
         args.trace_steps.mkdir(mode=0o700, parents=True)
     load_format = "safetensors" if args.real else "dummy"
@@ -137,7 +176,8 @@ def main():
         **({"kv_cache_memory_bytes": args.kv_cache_mib << 20} if args.kv_cache_mib else {}),
         enable_prefix_caching=False,
         speculative_config=spec_config,
-        disable_log_stats=not args.mtp,
+        disable_log_stats=not (args.mtp or args.pd_role),
+        **transfer,
         **({"worker_extension_cls": extension} if extension else {}),
     )
     print(f"LLM_CREATED weights={load_format}", flush=True)
@@ -158,13 +198,18 @@ def main():
             result = engine.generate([{"prompt_token_ids": prompt}], params, use_tqdm=False)
             elapsed = time.perf_counter() - start
             tokens = check_output(result[0].outputs[0], args.max_tokens, args.logprobs)
+            if args.pd_role:
+                check_pd_hit(result[0], cached)
+                if not cached:
+                    wait_for_handoff(str(args.pd_dir), prompt, args.tp_size)
+                print(f"PD_OK role={args.pd_role} cached={cached} tp={args.tp_size}", flush=True)
             metrics = None
             if args.mtp:
                 metrics = mtp_delta(before, mtp_counters(engine.get_metrics()))
                 print("MTP_STATS", json.dumps(metrics), flush=True)
             if args.trace_steps:
                 path = args.trace_steps / f"run-{iteration + 1:03d}.safetensors"
-                finish_args = (str(path), prompt, tokens, metrics)
+                finish_args = (str(path), prompt, tokens, metrics, cached)
         finally:
             if args.trace_steps:
                 engine.collective_rpc("finish_qwen4_steps", args=finish_args)

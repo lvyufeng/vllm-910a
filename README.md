@@ -10,7 +10,8 @@
 |---|---|---|
 | [AR](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/ar.env) | TP8、FP16、eager、单请求、总长 ≤128、无前缀缓存 | 真实权重短请求可运行；重复分数、专家选择有差异 |
 | [MTP](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env) | 同上，目标与草稿贪心、标准拒绝、k=1 | 能统计接受和拒绝，不代表逐步状态已对齐 |
-| PD、量化、长上下文 | 混合页复制已有 CPU 测试 | 不作为已验证部署档；旧栈性能不可套用 |
+| [PD 交接诊断](docs/pd.md) | TP4→TP4，单机先后启动，V1 混合缓存、私有文件 | 短样本逐字节回读及 8 个输出 ID 对齐；不是网络传输或常驻服务 |
+| 量化、长上下文 | 尚无新版实机验收 | 旧栈性能不可套用 |
 
 详见[真机记录](docs/validation.md)与[版本记录](CHANGELOG.md)。
 

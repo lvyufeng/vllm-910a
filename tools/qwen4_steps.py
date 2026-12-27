@@ -55,12 +55,14 @@ def _observe_sample(runner, batch, fn, args, kwargs):
     return result, (event, captured[0])
 
 
-def checked_trace(records, prompt, tokens, metrics=None):
+def checked_trace(records, prompt, tokens, metrics=None, cached=0):
     """Reconstruct committed score rows from actual query spans and sampler counts."""
     prompt, tokens = list(prompt), list(tokens)
     if not prompt or not tokens:
         raise ValueError("Empty prompt or generation")
-    events, scores, consumed, generated = [], [], [], []
+    if cached not in (0, len(prompt) - 1) or (cached and metrics is not None):
+        raise ValueError("Step tracing only supports a fresh prompt or a non-speculative N-1 hit")
+    events, scores, consumed, generated = [], [], prompt[:cached], []
     resume = 1
     verified = accepted = 0
     for i, (event, logits) in enumerate(records):
@@ -120,7 +122,12 @@ def checked_trace(records, prompt, tokens, metrics=None):
         raise ValueError("Worker token history disagrees with the visible completion")
     if metrics is not None and (verified, accepted) != (metrics["verified_tokens"], metrics["accepted_tokens"]):
         raise ValueError(f"Observed {accepted}/{verified} accepted drafts; scheduler reported {metrics}")
-    report = {"steps": events, "extra_worker_steps": len(records) - len(events), "metrics": metrics}
+    report = {
+        "steps": events,
+        "extra_worker_steps": len(records) - len(events),
+        "metrics": metrics,
+        "cached": cached,
+    }
     tensors = {
         "input_ids": torch.tensor(consumed[: len(prompt) + len(tokens) - 1], device="cpu"),
         "prompt_length": torch.tensor(len(prompt), device="cpu"),
@@ -163,7 +170,7 @@ class StepWorker:
                 setattr(runner, name, fn)
             self._step_hooks = stack.pop_all()
 
-    def finish_qwen4_steps(self, destination=None, prompt=None, tokens=None, metrics=None):
+    def finish_qwen4_steps(self, destination=None, prompt=None, tokens=None, metrics=None, cached=0):
         if self.rank != 0 or getattr(self, "_step_hooks", None) is None:
             return
         self._step_hooks.close()
@@ -173,7 +180,7 @@ class StepWorker:
             return
         from safetensors.torch import save
 
-        report, tensors = checked_trace(records, prompt, tokens, metrics)
+        report, tensors = checked_trace(records, prompt, tokens, metrics, cached)
         path = Path(destination)
         with path.with_suffix(".json").open("x") as f:
             json.dump(report, f, indent=2, allow_nan=False)

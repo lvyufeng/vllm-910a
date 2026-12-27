@@ -154,6 +154,27 @@ def test_ar_and_split_prefill_keep_only_predictive_rows():
     worker.finish_qwen4_steps()
 
 
+def test_handoff_checks_start_position_and_keeps_entire_prompt(tmp_path):
+    worker = Worker()
+    worker.start_qwen4_steps()
+    runner = worker.model_runner
+    runner.req_states.num_computed_tokens.gpu.fill_(2)
+    step(runner, PROMPT[-1:], [3])
+    step(runner, [3], [4])
+    for cached, reason in [(0, "stale position"), (1, "N-1"), (3, "N-1")]:
+        with pytest.raises(ValueError, match=reason):
+            checked_trace(worker._step_records, PROMPT, [3, 4], cached=cached)
+    with pytest.raises(ValueError, match="N-1"):
+        checked_trace(worker._step_records, PROMPT, [3, 4], METRICS, cached=2)
+    with pytest.raises(ValueError, match="prefill history"):
+        checked_trace(worker._step_records, [0, 1, 9], [3, 4], cached=2)
+    path = tmp_path / "consumer.safetensors"
+    worker.finish_qwen4_steps(str(path), PROMPT, [3, 4], None, 2)
+    report = json.loads(path.with_suffix(".json").read_text())
+    assert report["cached"] == 2 and report["steps"][0]["positions"] == [2]
+    assert load_file(path)["input_ids"].tolist() == PROMPT + [3]
+
+
 def test_prefix_comparison_includes_flip_but_not_different_contexts():
     worker = replay()
     _, baseline = checked_trace(worker._step_records, PROMPT, OUTPUT, METRICS)
