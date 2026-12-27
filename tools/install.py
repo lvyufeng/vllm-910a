@@ -33,6 +33,7 @@ def copy_bundle(stage, runtime, cfg):
         "probe_int8_head",
         "int8_experts_910a",
         "probe_int8_moe",
+        "probe_graph_910a",
         "compare_qwen4_logits",
     ):
         shutil.copy(src / "tools" / f"{name}.py", stage / "tools")
