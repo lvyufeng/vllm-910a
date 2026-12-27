@@ -21,7 +21,7 @@
 
 ## 测试分层
 
-- `./tools/check-release.sh`：Shell 语法、配方、配置、CPU 小张量测试。`--assembled` 还会检查完整清单、插件发现和安装位置中的 CPU 算子。
+- `./tools/check-release.sh`：Shell 语法、配方、配置、CPU 小张量测试。`--assembled` 还会检查完整清单、插件发现和组装位置中的 CPU 算子。默认检查 `build/runtime`；要验证并列的候选版本，用 `./tools/check-release.sh --assembled build/candidate`。相对路径从源码根目录解析，忽略外部导入根变量，不会替换原构建。
 - 真机：记录软件版本、可见设备、精度、缓存预算和实际输入。先执行 dummy，再对拍真实权重；对比 MTP 和 AR 时记录每个请求的接受、拒绝、目标消费历史和分数。首次编译、热首 token、稳态 decode、聚合吞吐分别统计。
 - 对拍：`python tools/compare_qwen4_logits.py cpu.safetensors npu.safetensors --json compare.json`。CPU 参考由下游产生。两边必须有相同的 `input_ids`；分叉后先强制重放候选历史。只在比较完成后才把 top-1 不同作为非零退出结果。老 trace 没有路由时仍能比较 logits。
 - 迁移到新模型或发布版本时，区分“构建通过”“真机能执行”“数值通过”“性能达标”。未覆盖的场景不标为支持。勿提交模型、运行时源码副本、缓存、私有配置、原始日志或测试张量。

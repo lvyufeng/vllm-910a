@@ -86,7 +86,7 @@ done
 
 ## 开发与容器
 
-在独立的 CPU 测试环境中安装 `torch`、`numpy`、`pytest`、`safetensors`，运行 `./tools/check-release.sh`；完成组装后运行 `./tools/check-release.sh --assembled`。该检查不会调用 NPU。性能、数值、回滚、PD 是独立的设备验收项。
+在独立的 CPU 测试环境中安装 `torch`、`numpy`、`pytest`、`safetensors`，运行 `./tools/check-release.sh`；完成组装后运行 `./tools/check-release.sh --assembled`。并列构建可用 `./tools/check-release.sh --assembled build/candidate`，校验、导入和 CPU 回归指向同一个候选目录。该检查不会调用 NPU。性能、数值、回滚、PD 是独立的设备验收项。
 
 容器构建复用已验证的原生安装包。自行提供包含匹配的 CANN、Python、torch-npu、第三方包及 Bash 的 **linux/arm64** 基础镜像，镜像必须用 `@sha256:…` 固定。运行 `BASE_IMAGE='registry/name@sha256:实际摘要' ./docker/ascend910a/build-image.sh`。容器不自带宿主机驱动；运行环境需已设置 CANN 变量、映射所需设备并挂载可信模型。该路径尚未实机验收，不会推送镜像。
 

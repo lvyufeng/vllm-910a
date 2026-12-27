@@ -118,3 +118,51 @@ def test_package_discovery_cannot_fall_back_to_system_packages(tmp_path, monkeyp
         check=False,
     )
     assert p.returncode and "No assembled runtime" in p.stderr
+
+
+@pytest.mark.parametrize(
+    "args", [["--bad"], ["--assembled", ""], ["--assembled", "--bad"], ["--assembled", "x", "y"]]
+)
+def test_release_check_rejects_unknown_selection(args, monkeypatch):
+    monkeypatch.setenv("PYTHON", "/bin/false")
+    result = subprocess.run([build.ROOT / "tools/check-release.sh", *args], capture_output=True, text=True)
+    assert result.returncode == 2 and "Usage:" in result.stderr
+
+
+@pytest.mark.parametrize("candidate", [None, "build/runtime", "build/second runtime"])
+def test_release_check_keeps_explicit_runtime_consistent(tmp_path, monkeypatch, candidate):
+    # Never call pytest recursively, even if the release check unexpectedly falls through.
+    root = tmp_path / "source"
+    script = root / "tools/check-release.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copy(build.ROOT / "tools/check-release.sh", script)
+    for rel in (
+        "build.sh",
+        "run.sh",
+        "install.sh",
+        "launcher.sh",
+        "update.sh",
+        "docker/ascend910a/build-image.sh",
+        "python",
+    ):
+        exe = root / rel
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text('#!/bin/bash\necho "${0##*/}|$*|${VLLM_910A_RUNTIME:-}|${LATEST_ASCEND_ROOT:-}"\n')
+        exe.chmod(0o755)
+    monkeypatch.setenv("PYTHON", str(root / "python"))
+    monkeypatch.setenv("VLLM_910A_RUNTIME", "ignore")
+    monkeypatch.setenv("LATEST_ASCEND_ROOT", "ignore")
+    args = []
+    if candidate:
+        (root / candidate).mkdir(parents=True)
+        args = ["--assembled"] if candidate == "build/runtime" else ["--assembled", candidate]
+    result = subprocess.run([script, *args], cwd=tmp_path, capture_output=True, text=True, check=True)
+    lines = result.stdout.splitlines()
+    assert "ignore" not in result.stdout and "python|-m pytest -q tests||" in lines
+    if candidate:
+        runtime = root / candidate
+        assert f"build.sh|--verify --output {runtime}||" in lines
+        assert f"run.sh|tools/check_environment.py --metadata-only|{runtime}|" in lines
+        assert f"python|-m pytest -q tests/cpu||{runtime}" in lines
+    else:
+        assert "--verify" not in result.stdout and "tests/cpu" not in result.stdout
