@@ -100,6 +100,8 @@ def main():
     parser.add_argument("--pd-dir", type=Path, help="Trusted private transfer directory, fresh for each pair")
     parser.add_argument("--int8-head", type=Path, help="Trusted local 910A head library; eager AR only")
     parser.add_argument("--pair-head", action="store_true", help="Replay FP16 on the exact INT8 hidden rows")
+    parser.add_argument("--int8-moe", type=Path, help="Trusted local 910A expert library; TP8 eager AR only")
+    parser.add_argument("--pair-moe", action="store_true", help="Compare local expert outputs before TP reduction")
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -127,6 +129,14 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.pair_moe and not args.int8_moe:
+        parser.error("--pair-moe requires --int8-moe")
+    if args.int8_moe:
+        if not args.real or args.init_only or args.mtp or args.pd_role or args.trace or args.tp_size != 8:
+            parser.error("--int8-moe requires real TP8 AR generation without PD or --trace")
+        if not args.int8_moe.is_file() or args.kv_cache_mib != 256:
+            parser.error("--int8-moe requires a trusted shared library and --kv-cache-mib 256")
+        extension = "qwen4_steps.StepWorker"
     if args.pair_head and not (args.int8_head and args.trace_steps):
         parser.error("--pair-head requires --int8-head and --trace-steps")
     if args.int8_head:
@@ -193,6 +203,15 @@ def main():
     print(f"LLM_CREATED weights={load_format}", flush=True)
     if args.init_only:
         return
+    if args.int8_moe:
+        start = time.perf_counter()
+        layers = dict(
+            engine.collective_rpc("enable_int8_experts", args=(str(args.int8_moe.resolve()), args.pair_moe))
+        )
+        if layers != dict.fromkeys(range(8), 40):
+            raise RuntimeError(f"Incomplete INT8 expert installation: {layers}")
+        print(f"INT8_MOE_READY {layers} pack_s={time.perf_counter() - start:.3f}", flush=True)
+        previous_moe = 0
     if args.int8_head:
         widths = dict(
             engine.collective_rpc("enable_int8_projection", args=(str(args.int8_head.resolve()), args.tp_size))
@@ -233,6 +252,15 @@ def main():
                 engine.collective_rpc("finish_qwen4_steps", args=finish_args)
         if args.trace_steps:
             print(f"STEPS_WRITTEN {path}", flush=True)
+        if args.int8_moe:
+            stats = dict(engine.collective_rpc("int8_expert_counts"))
+            if stats.keys() != layers.keys() or any(len(s["rows"]) != 40 for s in stats.values()):
+                raise RuntimeError("Missing INT8 expert counters")
+            totals = {n for s in stats.values() for n in s["rows"]}
+            if len(totals) != 1 or min(totals) - previous_moe < len(prompt) + len(tokens) - 1:
+                raise RuntimeError(f"Inconsistent INT8 expert coverage: {previous_moe} -> {totals}")
+            previous_moe = min(totals)
+            print("INT8_MOE_STATS", json.dumps(stats, allow_nan=False), flush=True)
         if args.int8_head:
             counts = dict(engine.collective_rpc("int8_projection_counts"))
             if counts.keys() != previous.keys() or any(counts[r] - previous[r] < len(tokens) for r in counts):

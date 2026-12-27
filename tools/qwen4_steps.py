@@ -176,7 +176,7 @@ def _paired_trace(rows, report, actual):
 
 
 class StepWorker:
-    """Observers last one generate(); an optional INT8 head lasts the engine."""
+    """Observers last one generate(); optional INT8 overrides last the engine."""
 
     def enable_int8_projection(self, library, tp):
         from int8_head_910a import install_projection
@@ -186,6 +186,20 @@ class StepWorker:
 
     def int8_projection_counts(self):
         return self.rank, self._int8_projection.rows
+
+    def enable_int8_experts(self, library, pair):
+        from int8_experts_910a import install_experts
+
+        self._int8_experts = install_experts(self.model_runner.get_model(), library, pair)
+        return self.rank, len(self._int8_experts)
+
+    def int8_expert_counts(self):
+        calls = self._int8_experts
+        stats = {"rows": [c.rows for c in calls]}
+        if calls[0].reference is not None:
+            worst = min(range(len(calls)), key=lambda i: calls[i].min_cosine)
+            stats.update(layer=worst, min_cosine=calls[worst].min_cosine, max_abs=max(c.max_abs for c in calls))
+        return self.rank, stats
 
     def start_qwen4_steps(self, pair_head=False):
         if self.rank != 0 and not pair_head:
