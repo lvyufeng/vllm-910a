@@ -65,14 +65,21 @@ def _segments(md, num_slots, num_tokens=None, seen=None):
     return segments
 
 
+def _sum_head_tile(x):
+    halves = x.square().reshape(*x.shape[:-1], 2, 64).sum(-1)
+    return halves[..., :1] + halves[..., 1:]
+
+
 def _sum_squares(x):
     """Sum the squared FP32 values of each GDN head, keeping the last dimension."""
-    squares = x.square()
     if x.shape[-1] != 128 or not x.numel():
-        return squares.sum(-1, keepdim=True)
-    # On dav-c100 the 128-lane norm varied on identical convolution outputs.
-    halves = squares.reshape(*x.shape[:-1], 2, 64).sum(-1)
-    return halves[..., :1] + halves[..., 1:]
+        return x.square().sum(-1, keepdim=True)
+    # On dav-c100 two 64-lane partials alone still varied at 10 head
+    # rows. Bound the reduction, not the token sequence or the SSM state.
+    if x.numel() <= 8 * 128:
+        return _sum_head_tile(x)
+    tiles = x.reshape(-1, 128).split(8)
+    return torch.cat([_sum_head_tile(tile) for tile in tiles]).reshape(*x.shape[:-1], 1)
 
 
 def _gated_norm(norm, x, z):

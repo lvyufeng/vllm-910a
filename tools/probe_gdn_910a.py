@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -83,18 +84,109 @@ def repeat(fn, repeats):
             variants.setdefault(name, set()).add(_digest(host))
             max_abs[name] = max(max_abs.get(name, 0.0), float((host.float() - baseline.float()).abs().max()))
     return {
-        name: dict(variants=len(v), max_abs=max_abs[name], first=_digest(first[name])) for name, v in variants.items()
+        name: dict(variants=len(v), max_abs=max_abs[name], first=_digest(first[name]))
+        for name, v in variants.items()
     }
+
+
+def check_squares(reduce, x, repeats):
+    """Hold fixed FP32 head rows, including the input of the final gated norm."""
+    if x.ndim != 3 or x.shape[-1] != 128 or not x.numel() or x.dtype != torch.float32:
+        raise ValueError("Expected nonempty FP32 head rows of width 128")
+    reference = x.detach().cpu().double().square().sum(-1, keepdim=True)
+    # Copy only the small reductions, not every convolution or recurrent state.
+    batch = [reduce(x) for _ in range(repeats)]
+    outputs = torch.stack([value.detach().cpu() for value in batch])
+    if outputs.shape != (repeats, *reference.shape) or outputs.dtype != torch.float32:
+        raise ValueError("The reduction must keep one FP32 value per head")
+    if not torch.isfinite(outputs).all() or not torch.isfinite(reference).all():
+        raise ValueError("Non-finite squared sum")
+    torch.testing.assert_close(outputs.double(), reference.expand_as(outputs), rtol=6e-7, atol=0)
+    return {
+        "variants": len({_digest(value) for value in outputs}),
+        "varying_heads": int((outputs != outputs[0]).any(0).sum()),
+        "max_relative": float(((outputs.double() - reference).abs() / reference.clamp_min(1e-30)).max()),
+    }
+
+
+def norm_inputs(sample, rows):
+    """Use prefixes or repetitions of one real prefill, never a new recurrence."""
+    q, k, _ = sample["conv"].split((256, 256, 512), dim=-1)
+    for name, value in (("q", q), ("k", k), ("out", sample["recurrent"])):
+        heads = value.reshape(len(value), -1, 128).float()
+        if rows > len(heads):
+            heads = heads.repeat((rows + len(heads) - 1) // len(heads), 1, 1)
+        yield name, heads[:rows]
+
+
+def _two64(x):
+    """Unbounded reference from the previous runtime, including its tensor rank."""
+    halves = x.square().reshape(*x.shape[:-1], 2, 64).sum(-1)
+    return halves[..., :1] + halves[..., 1:]
+
+
+def _aligned_squares(x):
+    """Align independent head rows only. No padding is visible to the model."""
+    rows = x.reshape(-1, 128)
+    count = len(rows)
+    if count % 8:
+        rows = F.pad(rows, (0, 0, 0, -count % 8))
+    halves = rows.square().reshape(-1, 2, 64).sum(-1)
+    return (halves[:, 0] + halves[:, 1])[:count].reshape(*x.shape[:-1], 1)
+
+
+def _pairwise_squares(x):
+    """Control with a fixed seven-level addition tree, independent of row count."""
+    partial = x.square()
+    while partial.shape[-1] > 1:
+        a, b = partial.chunk(2, dim=-1)
+        partial = a + b
+    return partial
+
+
+def compare_squares(gdn, sample, rows, repeats):
+    methods = {
+        "runtime": gdn._sum_squares,
+        "two64": _two64,
+        "aligned8": _aligned_squares,
+        "pairwise": _pairwise_squares,
+    }
+    stats = {}
+    for key, x in norm_inputs(sample, rows):
+        stats[key] = {
+            "input": _digest(x.detach().cpu().contiguous()),
+            "methods": {name: check_squares(fn, x, repeats) for name, fn in methods.items()},
+        }
+    return stats
+
+
+def compare_shard(gdn, layer, packed, ba, repeats):
+    """Compare full fresh prefills from the exact same projections, without reloading weights."""
+    sample = stages(gdn, layer, packed, ba)
+    for name, fn in (("two64", _two64), ("runtime", gdn._sum_squares), ("pairwise", _pairwise_squares)):
+        norms = {key: check_squares(fn, x, repeats) for key, x in norm_inputs(sample, len(packed))}
+        # Only in this isolated, single-threaded probe. Restore before yielding
+        # so a caller consuming just the first row cannot leave an override.
+        with patch.object(gdn, "_sum_squares", fn):
+            result = repeat(lambda: stages(gdn, layer, packed, ba), repeats)
+        yield dict(method=name, norms=norms, stages=result)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--rank", type=int, choices=range(8), default=4)
+    parser.add_argument("--rank", type=int, choices=range(8), help="TP8 weight shard (default: 4)")
     parser.add_argument("--repeats", type=int, default=64)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--norm-rows", nargs="+", type=int, help="Only check fixed-input squared sums, 1..128 rows")
+    group.add_argument("--compare-shards", action="store_true", help="Sequentially compare all TP8 layer-0 shards")
     args = parser.parse_args()
     if not 2 <= args.repeats <= 128:
         parser.error("Use 2..128 repeats")
+    if args.norm_rows and any(not 1 <= n <= 128 for n in args.norm_rows):
+        parser.error("Use 1..128 rows")
+    if args.compare_shards and args.rank is not None:
+        parser.error("--compare-shards selects all ranks; omit --rank")
     from check_environment import check
 
     check(device=True)
@@ -105,7 +197,24 @@ def main():
     if torch.npu.device_count() != 1 or torch_npu.npu.get_soc_version() != 102:
         parser.error("Select one allocated 910A")
     torch.npu.set_device(0)
+    if args.compare_shards:
+        for rank in range(8):
+            layer, h, packed, ba = load_inputs(args.model, rank, hc)
+            inputs = {name: _digest(x.cpu()) for name, x in (("input", h), ("qkvz", packed), ("ba", ba))}
+            for data in compare_shard(gdn, layer, packed, ba, args.repeats):
+                row = dict(rank=rank, inputs=inputs, repeats=args.repeats, **data)
+                print("SHARD_RESULT", json.dumps(row, allow_nan=False), flush=True)
+        return
+    if args.rank is None:
+        args.rank = 4
     layer, h, packed, ba = load_inputs(args.model, args.rank, hc)
+    if args.norm_rows:
+        sample = stages(gdn, layer, packed, ba)
+        for n in args.norm_rows:
+            stats = compare_squares(gdn, sample, n, args.repeats)
+            result = dict(rank=args.rank, rows=n, repeats=args.repeats, reductions=stats)
+            print("GDN_NORM", json.dumps(result, allow_nan=False), flush=True)
+        return
     for n in (5, 4, 1):
         inputs = {name: _digest(x[:n].cpu()) for name, x in (("input", h), ("qkvz", packed), ("ba", ba))}
         stats = repeat(lambda: stages(gdn, layer, packed[:n], ba[:n]), args.repeats)

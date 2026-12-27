@@ -108,8 +108,47 @@ def test_gdn_sum_norm_and_gate_preserve_head_boundaries(gdn, rows):
     torch.testing.assert_close(gated.double(), ref, rtol=6e-7, atol=1e-8)
 
 
+@pytest.mark.parametrize("heads", [2, 4, 8])
+@pytest.mark.parametrize("rows", [1, 2, 4, 5, 8, 9, 17])
+def test_gdn_reduction_bounds_head_rows_without_mixing_tokens(gdn, monkeypatch, heads, rows):
+    x = torch.randn(rows, heads, 256, generator=torch.Generator().manual_seed(7))[..., ::2]
+    before = x.clone()
+    counts = []
+    tile = gdn._sum_head_tile
+
+    def observe(value):
+        counts.append(value.numel() // 128)
+        return tile(value)
+
+    monkeypatch.setattr(gdn, "_sum_head_tile", observe)
+    result = gdn._sum_squares(x)
+    assert max(counts) <= 8 and sum(counts) == rows * heads
+    assert len(counts) == (rows * heads + 7) // 8
+    assert torch.equal(x, before)
+    assert torch.equal(result, torch.stack([tile(token) for token in x]))
+
+
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 7, 8, 9, 16, 31, 128])
+def test_norm_shape_controls_only_reduce_one_head(gdn, rows):
+    from tools.probe_gdn_910a import _aligned_squares, _pairwise_squares, compare_squares
+
+    gen = torch.Generator().manual_seed(76)
+    sample = dict(conv=torch.randn(5, 1024, generator=gen).half(), recurrent=torch.randn(5, 4, 128, generator=gen))
+    for key, result in compare_squares(gdn, sample, rows, 2).items():
+        assert key in ("q", "k", "out") and len(result["input"]) == 32
+        assert set(result["methods"]) == {"runtime", "two64", "aligned8", "pairwise"}
+        assert all(m["variants"] == 1 and not m["varying_heads"] for m in result["methods"].values())
+    x = torch.randn(rows, 2, 256, generator=gen)[..., ::2]
+    x[0, 0].zero_()
+    x[0, 1, -1] = 65504
+    for method in (_aligned_squares, _pairwise_squares):
+        actual = method(x)
+        torch.testing.assert_close(actual.double(), x.double().square().sum(-1, keepdim=True), rtol=6e-7, atol=0)
+        assert torch.equal(actual[:1], method(x[:1]))
+
+
 def test_fixed_shard_probe_matches_fresh_tp8_forward(gdn):
-    from tools.probe_gdn_910a import repeat, stages
+    from tools.probe_gdn_910a import check_squares, compare_shard, norm_inputs, repeat, stages
 
     gen = torch.Generator().manual_seed(910)
     layer = _Layer()
@@ -132,6 +171,23 @@ def test_fixed_shard_probe_matches_fresh_tp8_forward(gdn):
     row = stages(gdn, layer, packed, ba)
     assert torch.equal(row["core"], out.flatten(1))
     assert torch.equal(row["state"], layer.kv_cache[1][1])
+    original = gdn._sum_squares
+    controls = compare_shard(gdn, layer, packed, ba, 2)
+    for expected in ("two64", "runtime", "pairwise"):
+        control = next(controls)
+        assert control["method"] == expected and gdn._sum_squares is original
+        assert all(v["variants"] == 1 for v in control["stages"].values())
+        assert set(control["norms"]) == {"q", "k", "out"}
+    fixed = dict(norm_inputs(row, 9))
+    for key, x in fixed.items():
+        assert x.shape == (9, 4 if key == "out" else 2, 128)
+        assert torch.equal(x[:4], x[5:])
+        stats = check_squares(gdn._sum_squares, x, 3)
+        assert stats["variants"] == 1 and stats["varying_heads"] == 0
+    with pytest.raises(AssertionError):
+        check_squares(lambda x: x.square().mean(-1, keepdim=True), fixed["q"], 2)
+    with pytest.raises(ValueError, match="one FP32"):
+        check_squares(lambda x: x.square().sum(-1), fixed["k"], 2)
     stats = repeat(lambda: stages(gdn, layer, packed, ba), 3)
     assert all(v["variants"] == 1 and v["max_abs"] == 0 for v in stats.values())
     with pytest.raises(ValueError, match="matching TP8"):
