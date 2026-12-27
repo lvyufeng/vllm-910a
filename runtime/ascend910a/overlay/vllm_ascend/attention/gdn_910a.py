@@ -65,13 +65,24 @@ def _segments(md, num_slots, num_tokens=None, seen=None):
     return segments
 
 
+def _sum_squares(x):
+    """Sum the squared FP32 values of each GDN head, keeping the last dimension."""
+    squares = x.square()
+    if x.shape[-1] != 128 or not x.numel():
+        return squares.sum(-1, keepdim=True)
+    # On dav-c100 the 128-lane norm varied on identical convolution outputs.
+    halves = squares.reshape(*x.shape[:-1], 2, 64).sum(-1)
+    return halves[..., :1] + halves[..., 1:]
+
+
 def _gated_norm(norm, x, z):
     if norm.group_size not in (None, x.shape[-1]) or norm.activation not in ("sigmoid", "silu", "swish"):
         raise NotImplementedError("unsupported GDN gate or normalization group")
     gate = torch.sigmoid(z.float()) if norm.activation == "sigmoid" else F.silu(z.float())
     if not norm.norm_before_gate:
         x = x * gate
-    y = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + norm.eps) * norm.weight.float()
+    mean = _sum_squares(x) * (1.0 / 128) if x.shape[-1] == 128 else x.square().mean(-1, keepdim=True)
+    y = x * torch.rsqrt(mean + norm.eps) * norm.weight.float()
     return y * gate if norm.norm_before_gate else y
 
 
@@ -99,7 +110,7 @@ def _prepare_qkv(layer, y, b, a, heads, key_heads, dk, dv):
 
     def normalized(x):
         x = x.reshape(tokens, key_heads, dk).float()
-        x = x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+        x = x * torch.rsqrt(_sum_squares(x) + 1e-6)
         return x.unsqueeze(2).expand(-1, -1, ratio, -1).reshape(tokens, heads, dk)
 
     q = normalized(q) * (dk**-0.5)

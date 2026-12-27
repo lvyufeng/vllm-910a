@@ -3,6 +3,8 @@
 
 import torch
 
+from .hc_910a import _mean_square
+
 
 def ngram_ids_910a(
     input_ids: torch.Tensor,
@@ -84,5 +86,7 @@ def ple_gate_910a(
     v = value.reshape(T, 1, H).float()
     gated = (g.unsqueeze(-1) * v).to(dtype)  # [T, HC, H]
     gf = gated.float()
-    normed = gf * torch.rsqrt((gf * gf).mean(dim=-1, keepdim=True) + eps) * (1.0 + ncw)
+    # The replicated gate agreed across ranks before the convolution input
+    # diverged. Keep the FP16 rounding and change only the last RMS reduction.
+    normed = gf * torch.rsqrt(_mean_square(gf) + eps) * (1.0 + ncw)
     return gated.reshape(T, HC * H), normed.to(dtype).reshape(T, HC * H)

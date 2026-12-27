@@ -90,6 +90,24 @@ def _run(gdn, layer, md, x, b, a, z=None, out=None):
     return out
 
 
+@pytest.mark.parametrize("rows", [0, 1, 4, 5, 9, 16, 128])
+def test_gdn_sum_norm_and_gate_preserve_head_boundaries(gdn, rows):
+    generator = torch.Generator().manual_seed(4)
+    x = torch.randn(rows, 4, 256, generator=generator)[..., ::2]
+    if rows:
+        x[0, 0].zero_()
+        x[0, 1, 127] = 65504
+    actual = gdn._sum_squares(x)
+    expected = x.double().square().sum(-1, keepdim=True)
+    torch.testing.assert_close(actual.double(), expected, rtol=4e-7, atol=0)
+    norm = _Norm(generator)
+    norm.weight = torch.randn(128, generator=generator).half()
+    z = torch.randn(rows, 4, 128, generator=generator).half()
+    gated = gdn._gated_norm(norm, x, z)
+    ref = x.double() * torch.rsqrt(expected / 128 + norm.eps) * norm.weight.double() * torch.sigmoid(z.double())
+    torch.testing.assert_close(gated.double(), ref, rtol=6e-7, atol=1e-8)
+
+
 def test_fixed_shard_probe_matches_fresh_tp8_forward(gdn):
     from tools.probe_gdn_910a import repeat, stages
 

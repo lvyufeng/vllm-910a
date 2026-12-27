@@ -48,6 +48,29 @@ def test_combined_hc_preserves_residual_cast_and_weight_layout(hc, width, shared
     torch.testing.assert_close(normalized, reference.flatten(1).half(), rtol=1.1e-3, atol=2e-6)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 5, 9, 16])
+def test_ple_conv_input_uses_rounded_gate_per_stream(hc, rows):
+    ple = load_overlay("models/qwen4_exp/ple_ops_910a.py")
+    generator = torch.Generator().manual_seed(11)
+
+    def data(*shape):
+        return torch.randn(*shape, generator=generator).half()
+
+    # K and V share a non-contiguous row layout in the real merged projection.
+    key, value = data(rows, 10240).split([8192, 2048], -1)
+    hidden = data(rows, 8192)
+    nk, nq, nc = data(3, 8192)
+    gated, conv = ple.ple_gate_910a(key, value, hidden, nk, nq, nc, 1e-6)
+    assert gated.shape == conv.shape == (rows, 8192)
+    assert gated.dtype == conv.dtype == torch.float16
+    x = gated.float().view(rows, 4, 2048)
+    ref = x.double() * torch.rsqrt(x.double().square().mean(-1, keepdim=True) + 1e-6)
+    ref *= 1 + nc.double().view(4, 2048)
+    torch.testing.assert_close(conv, ref.flatten(1).half(), rtol=1.1e-3, atol=2e-6)
+    tiled = x * torch.rsqrt(hc._mean_square(x) + 1e-6) * (1 + nc.float().view(4, 2048))
+    assert torch.equal(conv, tiled.flatten(1).half())
+
+
 def test_hc_observer_uses_fp64_reference(hc):
     from tools.probe_hc_910a import check_mean
 
