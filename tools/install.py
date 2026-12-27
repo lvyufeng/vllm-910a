@@ -44,6 +44,7 @@ def copy_bundle(stage, runtime, cfg):
         "probe_gdn_910a",
         "probe_gdn_graph_910a",
         "probe_conv_pages_910a",
+        "probe_banked_gdn_910a",
         "compare_qwen4_logits",
         "verify_step_matrix",
     ):

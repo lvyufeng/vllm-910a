@@ -156,7 +156,10 @@ def enqueue(graph, inputs, snapshots, streams, scope, replay, events):
     producer, execution, consumer = streams
     if len({s.npu_stream for s in streams}) != 3:
         raise ValueError("Expected independent producer, execution and consumer streams")
-    for (meta, x), (pages, y) in zip(inputs, snapshots, strict=True):
+    outputs = (graph.pages, graph.out)
+    if hasattr(graph, "states"):
+        outputs += (graph.states,)
+    for (meta, x), snapshot in zip(inputs, snapshots, strict=True):
         with scope(producer):
             if events:
                 producer.wait_event(events[-1])
@@ -170,8 +173,8 @@ def enqueue(graph, inputs, snapshots, streams, scope, replay, events):
             events.append(execution.record_event())
         with scope(consumer):
             consumer.wait_event(events[-1])
-            pages.copy_(graph.pages, non_blocking=True)
-            y.copy_(graph.out, non_blocking=True)
+            for destination, source in zip(snapshot, outputs, strict=True):
+                destination.copy_(source, non_blocking=True)
             events.append(consumer.record_event())
 
 
