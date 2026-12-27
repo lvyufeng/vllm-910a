@@ -21,12 +21,14 @@ export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1
 site=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 paths=("$runtime" "$root/tools" "$site")
 if [[ -n "${VLLM_910A_DEPS:-}" ]]; then
-    paths+=("$(cd -- "$VLLM_910A_DEPS" && pwd -P)")
+    deps=$(cd -- "$VLLM_910A_DEPS" && pwd -P)
+    paths+=("$deps")
 fi
 if [[ -n "${ASCEND_HOME_PATH:-}" ]]; then
     paths+=("$ASCEND_HOME_PATH/python/site-packages" "$ASCEND_HOME_PATH/opp/built-in/op_impl/ai_core/tbe")
 fi
-export PYTHONPATH=$(IFS=:; echo "${paths[*]}")
+PYTHONPATH=$(IFS=:; printf '%s' "${paths[*]}")
+export PYTHONPATH
 case "$1" in
     tools/check_environment.py|tools/probe.py) set -- "$root/$1" "${@:2}" ;;
 esac

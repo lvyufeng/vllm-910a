@@ -1,0 +1,79 @@
+"""Install the verified native distribution or produce a minimal offline Docker context."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+if __package__:
+    from . import build
+else:
+    # -I deliberately omits both the working directory and the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import build
+
+
+def copy_bundle(stage, runtime, cfg):
+    src = build.ROOT
+    for rel in ("VERSION", "PROJECT_RELEASE.env", "LICENSE", "NOTICE", "launcher.sh", "run.sh"):
+        shutil.copy(src / rel, stage / rel)
+    (stage / "tools").mkdir()
+    for name in (
+        "launch",
+        "probe",
+        "check_environment",
+        "prepare_qwen4_text_config",
+        "qwen4_trace",
+        "compare_qwen4_logits",
+    ):
+        shutil.copy(src / "tools" / f"{name}.py", stage / "tools")
+    for profile in (src / "profiles").rglob("*.env"):
+        rel = profile.relative_to(src)
+        if rel.parts[1] == "local":
+            continue
+        if profile.resolve() != profile.absolute():
+            raise ValueError(f"Refusing a symlinked profile: {rel}")
+        (stage / rel.parent).mkdir(parents=True, exist_ok=True)
+        shutil.copy(profile, stage / rel)
+    dest = stage / "build/runtime"
+    shutil.copytree(runtime, dest, ignore=shutil.ignore_patterns("__pycache__"))
+    for path in stage.rglob("*"):
+        if path.is_file():
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+    build.verify(dest, cfg)
+    env = {**os.environ, "PYTHON": sys.executable, "VLLM_910A_RUNTIME": str(dest)}
+    env.pop("PROFILE_DIR", None)
+    subprocess.run([stage / "launcher.sh", "--validate-profiles"], env=env, check=True)
+    subprocess.run([stage / "run.sh", "tools/check_environment.py", "--metadata-only"], env=env, check=True)
+
+
+def install(runtime, prefix):
+    cfg = build.release()
+    build.verify(runtime, cfg)
+    if prefix.is_symlink() or prefix.exists():
+        raise ValueError(f"Refusing to overwrite {prefix}; use a fresh versioned prefix")
+    if prefix.resolve().is_relative_to(runtime.resolve()):
+        raise ValueError("The installation must be outside the build/runtime source")
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=prefix.parent) as tmp:
+        stage = Path(tmp) / "bundle"
+        stage.mkdir()
+        copy_bundle(stage, runtime, cfg)
+        stage.rename(prefix)
+    print(f"Installed {cfg['FORK_RELEASE']} at {prefix}. Use its launcher.sh with a matching CANN environment.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--prefix", required=True, type=Path, help="New destination; existing directories are refused"
+    )
+    parser.add_argument("--runtime", type=Path, default=build.ROOT / "build/runtime")
+    args = parser.parse_args()
+    try:
+        install(args.runtime.resolve(), args.prefix.absolute())
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Install failed: {exc}\n")

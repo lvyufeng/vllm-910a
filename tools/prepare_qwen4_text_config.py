@@ -19,10 +19,6 @@ import os
 import tempfile
 from pathlib import Path
 
-# Keep the MTP fields in the text config: vLLM uses
-# ``mtp_num_hidden_layers`` to size speculative decoding.
-TEXT_KEYS_DROP: list[str] = []
-
 # Symlink all tokenizer / generation support files.  Safetensors and the index
 # are linked separately.
 SUPPORT_FILES = [
@@ -42,12 +38,9 @@ SUPPORT_FILES = [
 UPSTREAM_SUFFIX = "-vllm35"
 
 
-def text_config(outer: dict, *, upstream: bool = True) -> dict:
-    if not upstream:
-        raise ValueError("only the upstream Qwen4Exp config is supported")
+def text_config(outer: dict) -> dict:
+    # Preserve MTP fields, including mtp_num_hidden_layers.
     text = dict(outer["text_config"])
-    for key in TEXT_KEYS_DROP:
-        text.pop(key, None)
 
     rope = dict(text.get("rope_parameters") or {})
     if not rope.get("mrope_section"):
@@ -66,7 +59,7 @@ def text_config(outer: dict, *, upstream: bool = True) -> dict:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--src", type=Path, default=Path("/data/models/Qwen4-35B-A3B"))
+    ap.add_argument("--src", type=Path, required=True)
     ap.add_argument("--dst", type=Path)
     ap.add_argument(
         "--upstream",

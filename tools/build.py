@@ -35,6 +35,11 @@ def release():
         raise ValueError("VERSION disagrees with PROJECT_RELEASE.env")
     if not re.fullmatch(r"[a-f0-9]{40}", settings["VLLM_ASCEND_COMMIT"]):
         raise ValueError("Expected a full Ascend source commit")
+    for key in ("VLLM_WHEEL_SHA256", "VLLM_ASCEND_SHA256"):
+        if not re.fullmatch(r"[a-f0-9]{64}", settings[key]):
+            raise ValueError(f"Expected a SHA-256 digest in {key}")
+    if not settings["VLLM_WHEEL_URL"].startswith("https://files.pythonhosted.org/"):
+        raise ValueError("Use an official PyPI wheel URL")
     return settings
 
 
@@ -138,6 +143,8 @@ def recipe():
         added = re.findall(r"^\+\+\+ b/(.+)$", data, re.MULTILINE)
         if not added or removed != added or len(added) != data.count("diff --git "):
             raise ValueError(f"Only edits of existing upstream files belong in {patch.name}")
+        if any(not re.fullmatch(r"vllm(?:_ascend)?/(?:\w+/)*\w+\.py", p) for p in added):
+            raise ValueError(f"Unexpected target in {patch.name}")
         targets.update(added)
     if targets != baseline.keys():
         raise ValueError(f"Patch targets differ from upstream.sha256: {sorted(targets ^ baseline.keys())}")
@@ -146,6 +153,15 @@ def recipe():
     if not new or targets.intersection(new):
         raise ValueError("Overlay must add new modules, not replace patched sources")
     return queue, baseline, new
+
+
+def recipe_hash():
+    queue, _, new = recipe()
+    files = [RUNTIME / "series", RUNTIME / "upstream.sha256", *queue, *(RUNTIME / "overlay" / p for p in new)]
+    h = hashlib.sha256()
+    for path in files:
+        h.update(f"{path.relative_to(RUNTIME)}:{digest(path)}\n".encode())
+    return h.hexdigest()
 
 
 def apply(stage, queue, baseline, new):
@@ -217,6 +233,8 @@ def verify(stage, cfg):
     manifest = json.loads((stage / MANIFEST).read_text())
     if manifest["release"] != cfg:
         raise ValueError("The assembled runtime was built for a different release")
+    if manifest.get("recipe") != recipe_hash():
+        raise ValueError("Patches or overlay changed since this build; rebuild into a new directory")
     actual = inventory(stage)
     expected = manifest["files"]
     changed = [n for n in actual.keys() | expected.keys() if actual.get(n) != expected.get(n)]
@@ -262,7 +280,7 @@ def main():
         setup, license_text = unpack(wheel, plugin, stage, cfg)
         apply(stage, queue, baseline, new)
         plugin_metadata(stage, cfg, setup, license_text)
-        manifest = {"release": cfg, "files": inventory(stage)}
+        manifest = {"release": cfg, "recipe": recipe_hash(), "files": inventory(stage)}
         (stage / MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         verify(stage, cfg)
         stage.rename(out)
