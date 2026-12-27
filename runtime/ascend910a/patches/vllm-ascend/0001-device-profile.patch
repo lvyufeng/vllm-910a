@@ -1,0 +1,101 @@
+diff --git a/vllm_ascend/device/device_config.py b/vllm_ascend/device/device_config.py
+index efaa2f3..c24fa2d 100644
+--- a/vllm_ascend/device/device_config.py
++++ b/vllm_ascend/device/device_config.py
+@@ -16,6 +16,7 @@ from vllm_ascend.device.hardware import (
+     AscendDeviceType,
+     device_type_from_runtime_soc,
+     device_type_from_soc_version,
++    is_ascend_910a,
+ )
+
+
+@@ -45,7 +46,13 @@ def _device_type_from_build_info() -> AscendDeviceType:
+ def get_device_config() -> DeviceConfig:
+     """Return the immutable hardware configuration for this installation."""
+
+-    return DeviceConfig(_device_type=_device_type_from_build_info())
++    built = _device_type_from_build_info()
++    if (built == AscendDeviceType._910A) != is_ascend_910a():
++        raise RuntimeError(
++            "910A requires SOC_VERSION=ascend910a at build time and VLLM_ASCEND_910A=1 at runtime. "
++            f"Built for {built.name}; rebuild the plugin or correct the environment."
++        )
++    return DeviceConfig(_device_type=built)
+
+
+ # Compatibility API. New business code must consume semantic HardwareProfile
+diff --git a/vllm_ascend/device/hardware.py b/vllm_ascend/device/hardware.py
+index d58a219..0340e64 100644
+--- a/vllm_ascend/device/hardware.py
++++ b/vllm_ascend/device/hardware.py
+@@ -10,6 +10,7 @@ must stay inside the device abstraction package; callers outside this package
+ should consume semantic capabilities from ``device_config`` instead.
+ """
+
++import os
+ from enum import Enum
+
+
+@@ -20,11 +21,14 @@ class AscendDeviceType(Enum):
+     A3 = 1
+     _310P = 2
+     A5 = 3
++    _910A = 4
+
+
+ _SOC_VERSION_TO_DEVICE_TYPE = {
+     "910b": AscendDeviceType.A2,
+     "910c": AscendDeviceType.A3,
++    "ascend910a": AscendDeviceType._910A,
++    "910a": AscendDeviceType._910A,
+     "310p": AscendDeviceType._310P,
+     "ascend910b1": AscendDeviceType.A2,
+     "ascend910b2": AscendDeviceType.A2,
+@@ -65,6 +69,8 @@ def device_type_from_soc_version(soc_version: str) -> AscendDeviceType:
+ def device_type_from_runtime_soc(soc_version: int) -> AscendDeviceType:
+     """Resolve the numeric SOC version reported by torch-npu."""
+
++    if soc_version == 102:  # Ascend 910A (CANN 9.2/9.3)
++        return AscendDeviceType._910A
+     if 220 <= soc_version <= 225:
+         return AscendDeviceType.A2
+     if 250 <= soc_version <= 256:
+@@ -74,3 +80,7 @@ def device_type_from_runtime_soc(soc_version: int) -> AscendDeviceType:
+     if soc_version == 260:
+         return AscendDeviceType.A5
+     raise RuntimeError(f"Cannot support runtime soc_version: {soc_version}.")
++
++
++def is_ascend_910a() -> bool:
++    return os.getenv("VLLM_ASCEND_910A") == "1"
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index 27563f8..df2df25 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -467,6 +467,25 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+ _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
+ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyType(
+     {
++        # Standard V2 runner and hybrid cache interfaces, not 310P's runner
++        # or A2's native operators. Enable only tested software contracts.
++        AscendDeviceType._910A: HardwareProfile(
++            _device_type=AscendDeviceType._910A,
++            attention_backend_family=AttentionBackendFamily.STANDARD,
++            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
++            default_worker_cls=_DEFAULT_WORKER_CLS,
++            device_adaptor_family=DeviceAdaptorFamily.STANDARD,
++            device_addressing_mode=DeviceAddressingMode.DIRECT,
++            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
++            moe_comm_policy=MoECommPolicy.ALLGATHER,
++            quantization_backend_family=QuantizationBackendFamily.STANDARD,
++            native_weight_formats=frozenset({WeightFormat.FP16}),
++            capabilities=frozenset({
++                HardwareCapability.AUTO_ENABLE_CUSTOM_OPS,
++                HardwareCapability.STANDARD_MAMBA_PATCH,
++                HardwareCapability.STANDARD_WORKER_PATCHES,
++            }),
++        ),
+         AscendDeviceType.A2: HardwareProfile(
+             _device_type=AscendDeviceType.A2,
+             flash_attn_npu_3_models=frozenset({FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN}),

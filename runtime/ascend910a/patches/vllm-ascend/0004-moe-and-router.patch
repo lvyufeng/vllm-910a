@@ -1,0 +1,60 @@
+diff --git a/vllm_ascend/ops/fused_moe/routed_experts.py b/vllm_ascend/ops/fused_moe/routed_experts.py
+index d85131e..4866307 100644
+--- a/vllm_ascend/ops/fused_moe/routed_experts.py
++++ b/vllm_ascend/ops/fused_moe/routed_experts.py
+@@ -38,6 +38,7 @@ from vllm_ascend.ascend_forward_context import (
+     get_mrv2_draft_routing_config,
+     use_cann_megamoe,
+ )
++from vllm_ascend.device.hardware import is_ascend_910a
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.distributed.expert_transfer.expert_offload_utils import expert_offload_weights
+ from vllm_ascend.lora.fused_moe import sync_lora_context
+@@ -124,6 +125,9 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+
+     def process_weights_after_loading(self, layer):
+         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
++        if is_ascend_910a():
++            # Keep the ND layout [E, 2I, H] / [E, H, I] for the torch fallback.
++            return
+
+         # Keep expert-aware loaders attached for later online weight updates.
+         enable_fused_mc2 = get_ascend_config().enable_fused_mc2
+@@ -184,6 +188,14 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
+         if getattr(layer, "swigluoai_uninterleave", False):
+             activation = "swigluoai_uninterleave"
+
++        if is_ascend_910a():
++            from vllm_ascend.ops.fused_moe.moe_910a import apply_unquantized_moe_910a
++
++            if getattr(activation, "value", activation) != "silu":
++                raise NotImplementedError(f"unsupported 910A MoE activation: {activation}")
++            routed_out = apply_unquantized_moe_910a(layer, x, topk_weights, topk_ids)
++            return FusedExpertsResult(routed_out=routed_out, expert_tokens=None)
++
+         moe_comm_method = _EXTRA_CTX.moe_comm_method
+         return moe_comm_method.fused_experts(
+             fused_experts_input=build_fused_experts_input(
+diff --git a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
+index a3cb794..8e34960 100644
+--- a/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
++++ b/vllm_ascend/ops/fused_moe/router/fused_topk_router.py
+@@ -26,6 +26,7 @@ from vllm.utils.math_utils import round_up
+ from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+ from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
++from vllm_ascend.device.hardware import is_ascend_910a
+ from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+ from vllm_ascend.utils import enable_custom_op
+
+@@ -214,6 +215,10 @@ class AscendFusedTopKRouter(AscendGroupedTopKRouter):
+         *,
+         input_ids: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        if is_ascend_910a():
++            return AscendGroupedTopKRouter._compute_routing(
++                self, hidden_states, router_logits, indices_type, input_ids=input_ids
++            )
+         binding = self._expert_pool_binding
+         pool = binding.dspark_expert_pool if binding is not None else None
+         if pool is not None and pool.active and (not _EXTRA_CTX.in_profile_run) and (not _EXTRA_CTX.is_draft_model):

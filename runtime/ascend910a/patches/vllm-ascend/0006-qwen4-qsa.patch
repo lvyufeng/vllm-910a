@@ -1,0 +1,129 @@
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index f851db5..4e3123c 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -65,6 +65,7 @@ from vllm_ascend.attention.utils import (
+     wait_for_kv_layer_from_connector,
+ )
+ from vllm_ascend.core.kv_cache_compat import CircularBufferSpec
++from vllm_ascend.device.hardware import is_ascend_910a
+ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
+ from vllm_ascend.distributed.utils import all_gather_async
+ from vllm_ascend.ops.linear import AscendMergedColumnParallelLinear
+@@ -430,6 +431,12 @@ def _store_qsa_cache_rows(
+     is_hnd: bool = False,
+ ) -> None:
+     """Store rows with the fused kernel without compacting a strided cache."""
++    if is_ascend_910a():
++        from .qsa_910a import store
++
++        if source_row_map is not None:
++            raise NotImplementedError("910A QSA does not support PCP")
++        return store(cache.transpose(1, 2) if is_hnd else cache, slot_mapping, rows)
+     flat_slots = slot_mapping.reshape(-1).contiguous()
+     # Preserve the encoded FP8 payload when storing quantized indexer keys.
+     if cache.dtype == torch.float8_e4m3fn:
+@@ -474,6 +481,12 @@ def _compress_qsa_groups(
+         compress_ratio,
+         rope_cache,
+     )
++    if is_ascend_910a():
++        from .qsa_910a import compress
++
++        if source_row_map is not None:
++            raise NotImplementedError("910A QSA does not support PCP")
++        return compress(*args)
+     if source_row_map is None:
+         result = qsa_compress_groups_with_ratio_fused(*args)
+     else:
+@@ -619,6 +632,11 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
+         )
+         if raw.num_actual_tokens != compressed.num_actual_tokens:
+             raise RuntimeError("QSA side-cache metadata token counts disagree")
++        if is_ascend_910a():
++            from .qsa_910a import host_metadata
++
++            cache = get_forward_context().additional_kwargs.setdefault("qsa_910a_host", {})
++            return host_metadata(raw, cache), host_metadata(compressed, cache)
+         return raw, compressed
+
+     def _fused_norm_rope_eligible(
+@@ -914,6 +932,8 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
+             position_rows = packed_rows
+         elif rope_position_cache is None:
+             position_rows = raw_metadata.logical_positions.view(-1, 1, 1).expand(-1, 1, 3)
++            if is_ascend_910a():
++                position_rows = position_rows.to(device=raw_key_cache.device)
+         else:
+             position_rows = qsa_indexer.canonical_qsa_rope_positions(positions)
+             if source_row_map is None:
+@@ -1076,6 +1096,10 @@ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
+         main_source_row_map: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         keys = self.compressed_key_cache.kv_cache
++        if is_ascend_910a():
++            from .qsa_910a import select
++
++            return select(query, keys, metadata, self.token_topk, self.compress_ratio, out)
+         indexer_format = getattr(self, "qsa_indexer_format", None)
+         kwargs: dict[str, Any] = {}
+         if indexer_format is not None:
+@@ -1248,6 +1272,18 @@ class AscendQSAImpl(AttentionImplBase[Any]):
+             raise NotImplementedError(
+                 "Ascend QSA GBSA attention needs the indexer metadata; call it through AscendQwen4ExpQSAAttention."
+             )
++        if is_ascend_910a():
++            from .qsa_910a import attend
++
++            key, value = kv_cache[:2]
++            if resolve_qsa_kv_layout(key)[1] == "PA_BNBD":
++                key, value = key.transpose(1, 2), value.transpose(1, 2)
++            # A draft reusing an explicit selection must still honor it.
++            dense_width = 0 if layer.indexer.skip_topk else layer.indexer.token_topk
++            return attend(
++                query, key, value, attn_metadata, layer.topk_indices_buffer, token_to_req,
++                logical_positions, seq_lens, self.scale, output, dense_width=dense_width,
++            )
+         return self._dispatch_qsa(
+             layer,
+             query,
+@@ -1532,6 +1568,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
+         prepared_metadata_ids: set[int],
+     ) -> None:
+         """Prepare shared QSA inputs after all cache metadata has been built."""
++        if is_ascend_910a():
++            return  # no QLI/GBSA device schedules on this backend
+         from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
+
+         try:
+@@ -2392,6 +2430,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+         self.is_mtp_qsa = "mtp" in prefix.split(".")
+         self.qsa_kv_format = kv_format
+         self.indexer.configure_cache_format(indexer_format)
++        if is_ascend_910a():
++            if (use_pcp or use_dcp or hisparse or kv_format is not QSAKVCacheFormat.BF16
++                    or indexer_format is not QSAIndexerFormat.BF16 or self.kv_cache_torch_dtype != torch.float16):
++                raise NotImplementedError("910A QSA requires TP-only unquantized FP16 caches")
++            # BF16 denotes the unquantized two-byte layout in the Ascend
++            # format enum. Use actual FP16 storage, including both side caches.
++            self.indexer.indexer_dtype = torch.float16
++            self.indexer.raw_key_cache.dtype = torch.float16
++            self.indexer.compressed_key_cache.dtype = torch.float16
++            self.use_fused_qsa_prepare = False
++            self.indexer.use_fused_pre_indexer = False
+         parallel = vllm_config.parallel_config
+         kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
+         self.indexer.qli_read64_prefill = kv_role == "kv_producer"
+@@ -2900,6 +2949,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+         side_metadata = metadata[self.indexer.raw_key_cache.prefix]
+         if side_metadata.num_actual_tokens != num_tokens:
+             raise RuntimeError("QSA main and side metadata token counts disagree")
++        if is_ascend_910a() and select_rows is None:
++            from .qsa_910a import host_metadata
++
++            cache = get_forward_context().additional_kwargs.setdefault("qsa_910a_host", {})
++            main_metadata = host_metadata(main_metadata, cache)
++            side_metadata = host_metadata(side_metadata, cache)
+
+         # Newer vLLM revisions call the owner with the packed projection when
+         # ``use_fused_qsa_prepare`` is enabled. The upstream indexer consumes

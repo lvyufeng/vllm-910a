@@ -1,0 +1,15 @@
+vllm-910a — independent, experimental Ascend 910A runtime distribution
+
+The original 910A overlay and offline probes were split from lvyufeng's
+910a-qwen work at ba47d2ad352da4d5dbbf12437ca07136f223c01a (Apache-2.0).
+This is not an official vLLM or Huawei release.
+
+The patches modify upstream vLLM (https://github.com/vllm-project/vllm)
+and vLLM Ascend (https://github.com/vllm-project/vllm-ascend). Both are
+Apache-2.0 projects. Retain their notices, licenses and those of bundled
+dependencies if redistributing assembled software. No upstream packages,
+model weights or CANN installation are included in this Git repository.
+
+The overlay, profile and separate release conventions were inspired by
+weicj/vLLM-2080Ti-Definitive (https://github.com/weicj/vLLM-2080Ti-Definitive).
+The 910A implementation does not use that project's CUDA patches or kernels.
