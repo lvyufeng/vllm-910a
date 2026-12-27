@@ -87,6 +87,7 @@ def main():
     traces = parser.add_mutually_exclusive_group()
     traces.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
     traces.add_argument("--trace-steps", type=Path, help="New directory for per-request AR or k=1 target decisions")
+    traces.add_argument("--trace-prefill", type=Path, help="Compare repeated FP16 prefill boundaries on all ranks")
     parser.add_argument("--prompt-ids", nargs="+", type=int, default=[100, 200, 300])
     parser.add_argument("--max-tokens", type=int, default=2)
     parser.add_argument(
@@ -129,6 +130,24 @@ def main():
             cached = len(args.prompt_ids) - 1
         args.pd_dir = args.pd_dir.absolute()
     extension = None
+    if args.trace_prefill:
+        if (
+            not args.real
+            or args.init_only
+            or args.mtp
+            or args.pd_role
+            or args.int8_moe
+            or args.int8_head
+            or args.repeat < 2
+            or args.max_tokens != 1
+            or max_prompt > 16
+            or args.max_num_batched_tokens < 1
+        ):
+            parser.error("--trace-prefill requires repeated real FP16 AR, one output, <=16 inputs, no PD or INT8")
+        args.trace_prefill = args.trace_prefill.absolute()
+        if args.trace_prefill.exists() or args.trace_prefill.is_symlink():
+            parser.error("--trace-prefill requires a new directory")
+        extension = "qwen4_drift.PrefillWorker"
     if args.pair_moe and not args.int8_moe:
         parser.error("--pair-moe requires --int8-moe")
     if args.int8_moe:
@@ -180,6 +199,10 @@ def main():
             wait_for_handoff(str(args.pd_dir), args.prompt_ids[:-1], args.tp_size)
     if args.trace_steps:
         args.trace_steps.mkdir(mode=0o700, parents=True)
+    if args.trace_prefill:
+        from qwen4_drift import summarize_ranks
+
+        args.trace_prefill.mkdir(mode=0o700, parents=True)
     load_format = "safetensors" if args.real else "dummy"
     spec_config = {"method": "mtp", "num_speculative_tokens": 1, "enforce_eager": True} if args.mtp else None
     engine = vllm.LLM(
@@ -229,6 +252,9 @@ def main():
             engine.collective_rpc("start_qwen4_trace")
         if args.trace_steps:
             engine.collective_rpc("start_qwen4_steps", args=(args.pair_head,))
+        observe_prefill = args.trace_prefill and prompt == args.prompt_ids
+        if observe_prefill:
+            engine.collective_rpc("start_qwen4_prefill", args=(prompt,))
         finish_args = ()
         try:
             start = time.perf_counter()
@@ -247,9 +273,18 @@ def main():
             if args.trace_steps:
                 path = args.trace_steps / f"run-{iteration + 1:03d}.safetensors"
                 finish_args = (str(path), prompt, tokens, metrics, cached)
+            if observe_prefill:
+                path = args.trace_prefill / f"run-{iteration + 1:03d}"
+                path.mkdir(mode=0o700)
+                finish_args = (str(path),)
         finally:
             if args.trace_steps:
                 engine.collective_rpc("finish_qwen4_steps", args=finish_args)
+            if observe_prefill:
+                engine.collective_rpc("finish_qwen4_prefill", args=finish_args)
+        if observe_prefill:
+            summary = summarize_ranks(path, args.tp_size, baseline=iteration == 0)
+            print("PREFILL_DIFF", json.dumps(summary, allow_nan=False), flush=True)
         if args.trace_steps:
             print(f"STEPS_WRITTEN {path}", flush=True)
         if args.int8_moe:

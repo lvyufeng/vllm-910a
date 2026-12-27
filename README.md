@@ -82,6 +82,8 @@ done
 
 比较发现 top-1 不同会在写出报告后以非零状态退出。逐步记录只校验输入、采样决策、历史长度和递归状态的恢复计数，不能证明所有缓存内容一致。
 
+要排查第一个预测前的分数波动，使用[逐层预填充对照](docs/drift.md)。这是 `tools/probe.py` 的独立选项 `--trace-prefill`，与上述两种记录模式互斥。
+
 ## 开发与容器
 
 在独立的 CPU 测试环境中安装 `torch`、`numpy`、`pytest`、`safetensors`，运行 `./tools/check-release.sh`；完成组装后运行 `./tools/check-release.sh --assembled`。该检查不会调用 NPU。性能、数值、回滚、PD 是独立的设备验收项。
