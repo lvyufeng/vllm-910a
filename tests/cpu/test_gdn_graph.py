@@ -238,6 +238,50 @@ def test_tolerances_reject_nonfinite_and_negative(gdn):
         probe._check_close(torch.tensor([float("nan")]), torch.zeros(1), 1e-5, 1e-4, "bad")
 
 
+@pytest.mark.parametrize("case", ["negative", "out_of_range", "empty", "bool", "shape", "dtype"])
+def test_reload_requires_one_active_fp32_lane(gdn, case):
+    state, *_ = _case(12)
+    steps = _steps(3)
+    index = {"negative": -1, "out_of_range": 3, "empty": 1, "bool": False}.get(case, 0)
+    lane = state[1]
+    if case == "shape":
+        lane = lane[:-1]
+    if case == "dtype":
+        lane = lane.half()
+    with pytest.raises(ValueError, match="GDN reload"):
+        probe.verify_gdn_steps(gdn, state, steps, _FakeExecution(), reloads={index: lane})
+
+
+def test_reload_observer_never_owns_graph_storage(monkeypatch, gdn):
+    state, *_ = _case(13)
+    pristine = state.clone()
+    steps = _steps(5)
+    reload = torch.zeros_like(state[1])
+    lifecycle = dict(builds=0, replays=0, exits=0)
+    monkeypatch.setattr(probe, "_Acl", lambda: None)
+    monkeypatch.setattr(probe, "_external_stream", lambda handle: nullcontext())
+    monkeypatch.setattr(probe, "model_ri", _fake_model_ri(lifecycle))
+    observed = []
+
+    def observe(i, out, lane):
+        observed.append(i)
+        if i == 3:
+            expected, value = _reference(gdn, torch.zeros_like(state), *steps[i][1:], steps[i][0])
+            assert torch.equal(lane, expected[1]) and torch.equal(out, value)
+        out.fill_(float("nan"))
+        lane.fill_(float("nan"))
+
+    probe.verify_gdn_steps(gdn, state, steps, _FakeExecution(), reloads={3: reload}, observe=observe)
+    assert observed == [0, 2, 3, 4] and torch.equal(state, pristine) and not reload.count_nonzero()
+
+    def fail(*args):
+        raise RuntimeError("observer error")
+
+    with pytest.raises(RuntimeError, match="observer error"):
+        probe.verify_gdn_steps(gdn, state, steps, _FakeExecution(), observe=fail)
+    assert lifecycle == dict(builds=2, replays=6, exits=2)
+
+
 def test_run_allocates_no_new_storage():
     from torch.utils._python_dispatch import TorchDispatchMode
 
