@@ -38,8 +38,8 @@ class _Acl:
 
 
 @contextmanager
-def model_ri(acl, record, execution):
-    """Build a single-stream model; the caller owns all static operands."""
+def model_ri(acl, record, execution, *, sync_each=True):
+    """Build a single-stream model. Async callers must fence operand reuse."""
     persistent, model = ct.c_void_p(), ct.c_void_p()
     with ExitStack() as stack:
         acl("aclrtCreateStreamWithConfig", ct.byref(persistent), 0, 4)  # ACL_STREAM_PERSISTENT
@@ -53,9 +53,14 @@ def model_ri(acl, record, execution):
 
         def replay():
             acl("aclmdlRIExecuteAsync", model, execution.npu_stream)
-            execution.synchronize()
+            if sync_each:
+                execution.synchronize()
 
-        yield replay
+        try:
+            yield replay
+        finally:
+            if not sync_each:
+                execution.synchronize()  # never destroy a model with executions outstanding
 
 
 def verify_replay(x, y, out, replay, sync):

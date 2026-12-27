@@ -71,3 +71,28 @@ def test_ri_releases_owned_resources_in_reverse_order(failure):
         assert "aclmdlRIDestroy" not in calls
     else:
         assert calls[-2] == "aclmdlRIDestroy"
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_async_ri_keeps_model_alive_until_final_fence(fail):
+    calls = []
+
+    def fake(name, *args):
+        calls.append(name)
+
+    def run():
+        stream = SimpleNamespace(npu_stream=42, synchronize=lambda: fake("sync"))
+        with model_ri(fake, lambda handle: fake("record"), stream, sync_each=False) as replay:
+            replay()
+            replay()
+            assert calls[-2:] == ["aclmdlRIExecuteAsync"] * 2
+            if fail:
+                raise ValueError("consumer")
+
+    if fail:
+        with pytest.raises(ValueError, match="consumer"):
+            run()
+    else:
+        run()
+    assert calls.count("sync") == 1
+    assert calls[-3:] == ["sync", "aclmdlRIDestroy", "aclrtDestroyStream"]
