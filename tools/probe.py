@@ -252,6 +252,11 @@ def main():
         help="Diagnostic only: use a trusted lib910a_short.so in 16 local TP8 projections of layers 0..3",
     )
     parser.add_argument(
+        "--check-qsa",
+        action="store_true",
+        help="With --cube-prefill: trace layer 3 and replay frozen operands after generation",
+    )
+    parser.add_argument(
         "--scale-short-hc", action="store_true", help="Test exact row scaling at the frozen HC site only"
     )
     parser.add_argument(
@@ -366,6 +371,8 @@ def main():
         parser.error("--scale-short-hc requires --check-short-cube")
     if args.band_short_hc and not args.scale_short_hc:
         parser.error("--band-short-hc requires --scale-short-hc")
+    if args.check_qsa and not args.cube_prefill:
+        parser.error("--check-qsa requires --cube-prefill")
     if args.check_short_cube is not None or args.cube_prefill is not None:
         library = args.check_short_cube or args.cube_prefill
         if (
@@ -522,7 +529,8 @@ def main():
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
         if observe_prefill:
             engine.collective_rpc(
-                "start_qwen4_prefill", args=(prompt, args.pad_qkvz, args.tree_prefill, args.cube_prefill)
+                "start_qwen4_prefill",
+                args=(prompt, args.pad_qkvz, args.tree_prefill, args.cube_prefill, args.check_qsa),
             )
         finish_args = ()
         try:
@@ -592,6 +600,13 @@ def main():
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
     if args.matrix_member:
         verify_step_matrix.seal(args)
+    if args.check_qsa:
+        replies = engine.collective_rpc("check_frozen_qsa")
+        by_rank = dict(replies)
+        if len(replies) != 8 or set(by_rank) != set(range(8)):
+            raise RuntimeError("Incomplete QSA replay")
+        for rank in range(8):
+            print("FROZEN_QSA", json.dumps(dict(rank=rank, **by_rank[rank]), allow_nan=False), flush=True)
     if args.check_projections:
         replies = engine.collective_rpc("check_frozen_projections", args=(args.check_fixed_k,))
         sites = dict(replies)

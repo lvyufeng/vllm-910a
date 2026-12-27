@@ -625,7 +625,7 @@ def _check_ple_history(records, chunk, layer):
 class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
-    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None, cube=None):
+    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None, cube=None, qsa=False):
         from vllm.distributed import get_tp_group
 
         if getattr(self, "_prefill_hooks", None) is not None:
@@ -634,6 +634,8 @@ class PrefillWorker:
             raise ValueError("Tree control requires the QKVZ padding baseline")
         if cube is not None and (pad_qkvz or tree is not None or not 1 <= len(prompt) <= 16):
             raise ValueError("Cube requires unpadded prefill without other controls")
+        if qsa and not cube:
+            raise ValueError("QSA controls require Cube prefill")
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
@@ -650,6 +652,14 @@ class PrefillWorker:
                 recorder.tree_calls = _install_tree(hooks, model.model.layers, method, tree)
             if cube is not None:
                 recorder.cube = _install_cube(hooks, model.model.layers, method, cube)
+            if qsa:
+                if __package__:
+                    from . import qsa_control_910a
+                else:
+                    import qsa_control_910a
+
+                qsa_control_910a.observe(hooks, model.model.layers[3].self_attn, recorder._save, _override)
+                recorder.qsa_check = qsa_control_910a.operands
             self._prefill_hooks = hooks.pop_all()
         self._prefill_recorder = recorder
 
@@ -660,6 +670,9 @@ class PrefillWorker:
         if destination is None:
             return
         current = recorder.collect(40)
+        if hasattr(recorder, "qsa_check"):
+            for chunk, n in enumerate(recorder.chunks):
+                recorder.qsa_check(current, n, chunk)
         cube = {name: site.verify(current, recorder.chunks) for name, site in recorder.cube.items()}
         reference = getattr(self, "_prefill_baseline", None)
         rows = compare(current, reference)
@@ -673,6 +686,17 @@ class PrefillWorker:
             if cube:
                 report["cube"] = cube
             json.dump(report, out, allow_nan=False)
+
+    def check_frozen_qsa(self):
+        if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
+            raise RuntimeError("QSA requires a completed baseline and no active hooks")
+        if __package__:
+            from .qsa_control_910a import replay
+        else:
+            from qsa_control_910a import replay
+
+        attn = self.model_runner.get_model().model.layers[3].self_attn
+        return self.rank, replay(attn, self._prefill_baseline)
 
     def check_frozen_projections(self, fixed_k=False):
         from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
