@@ -28,6 +28,7 @@ def copy_bundle(stage, runtime, cfg):
         "prepare_qwen4_text_config",
         "qwen4_trace",
         "qwen4_steps",
+        "qwen4_gdn_replay",
         "qwen4_drift",
         "pd_connector_910a",
         "probe_pd_pair_910a",

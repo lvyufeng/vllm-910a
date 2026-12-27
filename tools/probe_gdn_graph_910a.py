@@ -192,8 +192,11 @@ def _exact_zero(tensor):
     return not host.any().item()
 
 
-def verify_gdn_steps(gdn, state, steps, execution, *, atol=1e-5, rtol=1e-4):
-    """Record one graph and compare each step with eager ``gdn._ssm_run``."""
+def verify_gdn_steps(gdn, state, steps, execution, *, atol=1e-5, rtol=1e-4, reloads=None, observe=None):
+    """Replay an isolated graph. Optional segment boundaries reload one lane.
+
+    ``observe`` sees only host copies of active outputs, never device storage.
+    """
     steps = list(steps)
     if not steps:
         raise ValueError("expected at least one GDN step")
@@ -203,15 +206,23 @@ def verify_gdn_steps(gdn, state, steps, execution, *, atol=1e-5, rtol=1e-4):
             raise ValueError("each GDN step must be (slot, q, k, v, decay, beta)")
         _validate_slot(step[0])
         _validate_state_inputs(state, *step[1:])
+    reloads = {} if reloads is None else reloads
+    for index, value in reloads.items():
+        if type(index) is not int or not 0 <= index < len(steps) or steps[index][0] is None:
+            raise ValueError("a GDN reload must target an active step")
+        if value.shape != state.shape[1:] or value.dtype != state.dtype or value.device != state.device:
+            raise ValueError("a GDN reload must match one FP32 state lane")
 
     # Build every eager oracle before recording, so no eager device temporary
     # can be freed and reused under the recorded graph's static addresses.
     reference_state = state.detach().clone()
     expected = []
-    for slot, q, k, v, decay, beta in steps:
+    for index, (slot, q, k, v, decay, beta) in enumerate(steps):
         if slot is None:
             expected.append((None, None))
         else:
+            if index in reloads:
+                reference_state[slot].copy_(reloads[index])
             eager = gdn._ssm_run(
                 reference_state[slot],
                 q[None],
@@ -254,6 +265,8 @@ def verify_gdn_steps(gdn, state, steps, execution, *, atol=1e-5, rtol=1e-4):
         for index, (slot, q, k, v, decay, beta) in enumerate(steps):
             expected_out, expected_state = expected[index]
             before_state = graph.state.detach().cpu().clone()
+            if index in reloads:
+                graph.state[slot].copy_(reloads[index])
             graph.configure(slot, q, k, v, decay, beta)
             graph.out.fill_(-1024)
             execution.synchronize()
@@ -280,6 +293,8 @@ def verify_gdn_steps(gdn, state, steps, execution, *, atol=1e-5, rtol=1e-4):
                 state_abs, state_rel = _check_close(
                     got_state[slot], expected_state, atol, rtol, f"step {index} state slot {slot}"
                 )
+                if observe is not None:
+                    observe(index, got_out, got_state[slot].clone())
             output_max_abs = max(output_max_abs, out_abs)
             output_max_rel = max(output_max_rel, out_rel)
             state_max_abs = max(state_max_abs, state_abs)

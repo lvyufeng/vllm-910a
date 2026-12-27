@@ -259,12 +259,17 @@ class StepWorker:
         return self.rank, evidence if evidence is not None else {"enabled": False}
 
     def destroy_worker_extension(self):
+        if getattr(self, "_step_hooks", None) is not None:
+            self.finish_qwen4_steps()
+        self._gdn_requests = []
         state = getattr(self, "_ri_moe", None)
         if state is not None and not state["released"]:
             self._release_ri_moe("shutdown")
 
-    def start_qwen4_steps(self, pair_head=False):
-        if self.rank != 0 and not pair_head:
+    def start_qwen4_steps(self, pair_head=False, verify_gdn=False):
+        if pair_head and verify_gdn:
+            raise ValueError("GDN replay requires FP16-only step tracing")
+        if self.rank != 0 and not (pair_head or verify_gdn):
             return
         if getattr(self, "_step_hooks", None) is not None:
             raise RuntimeError("Step observer already active")
@@ -292,7 +297,15 @@ class StepWorker:
             return result
 
         with ExitStack() as stack:
-            overrides = {"sample": sample}
+            self._gdn_samples = None
+            if verify_gdn:
+                if __package__:
+                    from .qwen4_gdn_replay import attach_target
+                else:
+                    from qwen4_gdn_replay import attach_target
+
+                self._gdn_samples = attach_target(stack, runner.get_model().model.layers[0].linear_attn)
+            overrides = {"sample": sample} if self.rank == 0 or pair_head else {}
             if self.rank == 0:
                 overrides["postprocess_sampled"] = update
             for name, fn in overrides.items():
@@ -310,6 +323,14 @@ class StepWorker:
         self._step_hooks = None
         records, self._step_records = self._step_records, []
         rows, self._reference_rows = self._reference_rows, None
+        samples, self._gdn_samples = self._gdn_samples, None
+        if samples is not None:
+            if destination is None:
+                self._gdn_requests = []
+                return
+            if not samples:
+                raise ValueError("GDN observer did not see the target layer")
+            self._gdn_requests = [*getattr(self, "_gdn_requests", []), samples]
         if destination is None or self.rank != 0:
             return
         from safetensors.torch import save
@@ -325,3 +346,24 @@ class StepWorker:
             json.dump(report, f, indent=2, allow_nan=False)
         with path.open("xb") as f:
             f.write(save(tensors))
+        if samples is not None:
+            if __package__:
+                from .qwen4_gdn_replay import schedule
+            else:
+                from qwen4_gdn_replay import schedule
+
+            return schedule(report)
+
+    def verify_gdn_replays(self, plans):
+        if getattr(self, "_step_hooks", None) is not None:
+            raise RuntimeError("Do not build a graph during generation")
+        requests, self._gdn_requests = getattr(self, "_gdn_requests", []), []
+        if __package__:
+            from .qwen4_gdn_replay import replay_requests
+        else:
+            from qwen4_gdn_replay import replay_requests
+        from vllm_ascend.attention import gdn_910a
+
+        layer = self.model_runner.get_model().model.layers[0].linear_attn
+        torch.npu.synchronize()
+        return self.rank, replay_requests(gdn_910a, layer, requests, plans, torch.npu.current_stream())

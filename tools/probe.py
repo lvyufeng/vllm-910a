@@ -172,11 +172,50 @@ def check_ri_route_change(ri):
 
 def check_ri_release(replies, ranks):
     expected = {
-        rank: dict(rank=rank, layer=0, source="rpc", restored=True, closed=True, already=False) for rank in range(ranks)
+        rank: dict(rank=rank, layer=0, source="rpc", restored=True, closed=True, already=False)
+        for rank in range(ranks)
     }
     if len(replies) != ranks or dict(replies) != expected:
         raise RuntimeError(f"Incomplete RI expert cleanup: {replies}")
     return dict(replies)
+
+
+def check_gdn_replays(replies, plans, ranks):
+    """Check the actual per-rank slot evidence against rank zero's sampler spans."""
+    by_rank = dict(replies)
+    if len(replies) != ranks or set(by_rank) != set(range(ranks)) or not plans:
+        raise RuntimeError("Incomplete GDN replay ranks or requests")
+    report = by_rank[0]
+    if any(item != report for item in by_rank.values()):
+        raise RuntimeError("Different GDN replay layouts across ranks")
+    rows = writes = 0
+    if len(report["layout"]) != len(plans) or report["empty"] != len(plans):
+        raise RuntimeError("Missing GDN request or empty replay")
+    for layout, plan in zip(report["layout"], plans, strict=True):
+        if not layout or len(layout) != len(plan["steps"]):
+            raise RuntimeError("Missing GDN worker spans")
+        for (n, slots, offset, count), (length, resume, drafts) in zip(layout, plan["steps"], strict=True):
+            if (
+                any(type(v) is not int for v in (n, offset, count))
+                or n != length
+                or n < 1
+                or len(slots) not in (1, 2)
+                or any(type(s) is not int or s < 1 for s in slots)
+                or len(set(slots)) != len(slots)
+                or (len(slots) == 1 and (drafts or offset != 0 or count != 1))
+                or (len(slots) == 2 and (offset != resume - 1 or n != drafts + 1 or count != n))
+            ):
+                raise RuntimeError("Invalid GDN replay span or slot")
+            rows += n
+            writes += count
+    if (
+        any(type(report[key]) is not int for key in ("rows", "state_writes", "reloads", "empty"))
+        or rows != report["rows"]
+        or writes != report["state_writes"]
+        or not len(plans) <= report["reloads"] <= writes
+    ):
+        raise RuntimeError("Inconsistent GDN replay counters")
+    return report
 
 
 def main():
@@ -211,6 +250,9 @@ def main():
     parser.add_argument(
         "--verify-ri-moe", action="store_true", help="Verify layer 0 experts through explicit model-RI replay"
     )
+    parser.add_argument(
+        "--verify-ri-gdn", action="store_true", help="With --trace-steps: replay copies of layer 0 GDN state"
+    )
     args = parser.parse_args()
     if not (args.model / "config.json").is_file():
         parser.error("--model must be a local directory containing config.json")
@@ -231,6 +273,30 @@ def main():
     ri_error = verify_ri_moe_error(args)
     if ri_error:
         parser.error(ri_error)
+    if args.verify_ri_gdn and (
+        os.environ.get("TASK_QUEUE_ENABLE") != "0"
+        or not args.trace_steps
+        or not args.real
+        or args.init_only
+        or args.tp_size != 8
+        or args.kv_cache_mib != 256
+        or not 2 <= args.repeat <= 3
+        or not args.interleave_ids
+        or not 2 <= args.max_tokens <= 16
+        or max_prompt > 16
+        or not 2 <= args.max_num_batched_tokens <= 16
+        or min(len(args.prompt_ids), len(args.interleave_ids)) < 2
+        or args.pd_role
+        or args.pd_dir
+        or args.int8_head
+        or args.int8_moe
+        or args.pair_head
+        or args.pair_moe
+    ):
+        parser.error(
+            "--verify-ri-gdn needs TASK_QUEUE_ENABLE=0, real FP16 TP8 --trace-steps, "
+            "--kv-cache-mib 256, --repeat 2..3, --interleave-ids, 2..16 inputs, outputs and batch slots, no PD"
+        )
     cached = 0
     if args.pd_role or args.pd_dir:
         try:
@@ -359,6 +425,7 @@ def main():
         print("INT8_HEAD_READY", widths, flush=True)
         previous = dict.fromkeys(widths, 0)
     params = vllm.SamplingParams(max_tokens=args.max_tokens, temperature=0, ignore_eos=True, logprobs=args.logprobs)
+    gdn_plans = []
     for iteration, prompt in enumerate(request_sequence(args.prompt_ids, args.repeat, args.interleave_ids)):
         print(f"REQUEST run={iteration + 1} prompt_ids={prompt}", flush=True)
         if args.mtp:
@@ -366,7 +433,7 @@ def main():
         if args.trace and iteration == 0:
             engine.collective_rpc("start_qwen4_trace")
         if args.trace_steps:
-            engine.collective_rpc("start_qwen4_steps", args=(args.pair_head,))
+            engine.collective_rpc("start_qwen4_steps", args=(args.pair_head, args.verify_ri_gdn))
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
         if observe_prefill:
             engine.collective_rpc("start_qwen4_prefill", args=(prompt, args.pad_qkvz))
@@ -394,7 +461,11 @@ def main():
                 finish_args = (str(path),)
         finally:
             if args.trace_steps:
-                engine.collective_rpc("finish_qwen4_steps", args=finish_args)
+                replies = engine.collective_rpc("finish_qwen4_steps", args=finish_args)
+                if args.verify_ri_gdn and finish_args:
+                    if len(replies) != args.tp_size or not replies[0] or any(r is not None for r in replies[1:]):
+                        raise RuntimeError("Expected exactly one sampler schedule from rank zero")
+                    gdn_plans.append(replies[0])
             if observe_prefill:
                 engine.collective_rpc("finish_qwen4_prefill", args=finish_args)
         if observe_prefill:
@@ -425,6 +496,10 @@ def main():
             print(f"TRACE_WRITTEN {args.trace}", flush=True)
         label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
+    if args.verify_ri_gdn:
+        replies = engine.collective_rpc("verify_gdn_replays", args=(gdn_plans,))
+        stats = check_gdn_replays(replies, gdn_plans, args.tp_size)
+        print("RI_GDN_OK", json.dumps(dict(ranks=args.tp_size, **stats), allow_nan=False), flush=True)
     if args.verify_ri_moe:
         released = check_ri_release(engine.collective_rpc("release_ri_moe"), args.tp_size)
         print("RI_MOE_RELEASED", json.dumps(released, sort_keys=True, allow_nan=False), flush=True)

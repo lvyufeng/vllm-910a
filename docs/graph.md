@@ -67,6 +67,27 @@ ASCEND_RT_VISIBLE_DEVICES=0 TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 \
 
 这是**独立状态张量**的诊断，两个活动槽分别代表两个逻辑请求，并非调度器实际分配的物理页。没有捕获卷积、上游页表、TP 通信、拒绝回滚或调度。掩码传输与逐步回读也不适合测速。
 
+## 真实请求的首层 GDN 缓存副本对照
+
+`--verify-ri-gdn` 与 `--trace-steps` 配合，在每个 TP8 worker 的目标模型第 0 层[临时采集有效窗口](../tools/qwen4_gdn_replay.py)，用 rank 0 已核验的采样记录确定每一步该恢复哪一列。所有请求结束、移除采集钩子后，才对副本建图。**模型生成始终用 eager；图不会读写真实物理页。**
+
+```bash
+set -e
+umask 077
+args=(tools/probe.py --model "${model:?}" --real --tp-size 8
+      --prompt-ids 760 6511 314 9338 369 --interleave-ids 96328 102357 96878
+      --max-num-batched-tokens 8 --kv-cache-mib 256 --repeat 2 --max-tokens 8 --verify-ri-gdn)
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 \
+  ./run.sh "${args[@]}" --trace-steps results/gdn-ar
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 \
+  ./run.sh "${args[@]}" --trace-steps results/gdn-mtp --mtp
+```
+
+- 仅限本机单请求、FP16、每卡 256 MiB，禁用 PD 和 INT8。主提示重复 2 或 3 次，在末次前插入不同提示。提示长度、输出长度和批次预算均为 2–16。只在内存保留状态副本，采样记录和分数文件按私有数据管理，每次使用新目录。
+- 新请求从零历史开始，不读取前一请求遗留的页内容。后续调用先逐字节核对实际读入的递归状态和卷积窗口；k=1 下拒绝草稿应从第一列恢复，接受后从第二列恢复。即使某列后来被拒绝，也要验证该列的实际写入。越过调度停止点的额外调用只检查数量，不计为接受或拒绝。
+- 每卡单独建一张 FP32 递推图，按请求交替使用两个临时槽，遇到请求边界、回滚或低精度页重新装载状态。每个请求后追加一次合成空步。卷积、归一化、门控和物理页选择均在图外；检查卷积写入、递归状态写入及门控后的核心输出与实测字节相同。
+- 除每个请求的 `DECODE_OK` 外，还须核对 `RI_GDN_OK`、引擎正常退出和工作进程回收。`layout` 依次列出每次请求每步的 `[有效行数, 物理槽列表, 恢复列偏移, 状态写入列数]`；`rows`、`state_writes`、`empty`、`reloads` 为每卡计数。仅凭空步和逻辑槽交替不能证明引擎重用了某个物理页。
+
 ## 与上游引擎的边界
 
 锁定的 Ascend V2 runner 通过 `worker/v2/utils.py` 调用 `torch.npu.graph`。显式 model-RI 不是该接口的直接替代。当前还不能把整个前向原样记录：
