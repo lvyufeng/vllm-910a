@@ -43,6 +43,7 @@ def copy_bundle(stage, runtime, cfg):
         "probe_gdn_910a",
         "probe_gdn_graph_910a",
         "compare_qwen4_logits",
+        "verify_step_matrix",
     ):
         shutil.copy(src / "tools" / f"{name}.py", stage / "tools")
     for profile in (src / "profiles").rglob("*.env"):

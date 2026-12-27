@@ -122,6 +122,34 @@ OMP_NUM_THREADS=1 ./run.sh "${args[@]}" --int8-head "${lib:?}" --int8-moe "${moe
 
 另在 TP8 的两套引擎中执行 C、A、C，每个请求输出 8 个词元。[首层缓存副本对照](graph.md#ts-87-八卡实测)覆盖每卡 24 次 AR、29 次 k=1 递归状态写入，4 次拒绝后恢复第一列、6 次接受后恢复第二列。两次英文请求的 AR 与 k=1 输出均在第 6 个词元分叉。图只在生成结束后运行，没有接管引擎的物理页读写。
 
+## 四组多步重复性检查
+
+用同一套已核验的模型和运行时，依次启动四套新引擎，逐组确认干净退出后再开始下一组。**不启用**投影补齐、固定求和、图、INT8、PD、前缀缓存或额外的 logprobs。`--trace-steps` 同步读取目标分数，因此只用于正确性检查。`--matrix-member` 校验指定负载，在四次生成结束后记录运行时清单、模型配置和权重索引、采集脚本及产物的摘要。索引摘要不能代替权重文件核验，仍须确保各组使用同一套可信权重。
+
+```bash
+set -e
+umask 077
+mkdir "${trial:?new private directory}"
+for batch in 8 4; do
+  for mode in ar mtp; do
+    opts=()
+    if [[ $mode == mtp ]]; then opts+=(--mtp); fi
+    ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1 \
+      ./run.sh tools/probe.py --model "${model:?}" --real --tp-size 8 --kv-cache-mib 256 \
+        --prompt-ids 760 6511 314 9338 369 --interleave-ids 96328 102357 96878 \
+        --max-tokens 8 --repeat 3 --max-num-batched-tokens "$batch" "${opts[@]}" \
+        --trace-steps "$trial/$mode$batch" --matrix-member
+  done
+done
+OMP_NUM_THREADS=1 ./run.sh -m verify_step_matrix "$trial" \
+  --cpu-c "${cpu_c:?English reference}" --cpu-a "${cpu_a:?Chinese reference}" \
+  --output "$trial/comparison.json"
+```
+
+[离线审计](../tools/verify_step_matrix.py)需要两份下游独立生成的 CPU 贪心参考。每份包含 `prompt_length`、`input_ids`（提示加前 7 个输出）、`tokens`（8 项）和 `logits`（FP32，8 × 248320）。英文 C 对应 5 个输入，中文 A 对应 3 个输入。预算 4 时只将 C 拆为 4+1，A 仍需整段执行。审计复核请求顺序 C、C、A、C，检查每步位置、接受或拒绝、恢复计数与可见行，排除被拒绝的草稿行、超出输出长度的奖励和末尾异步执行。该检查不读取缓存内容。
+
+报告包含 12 对组内英文重复、8 对同预算跨模式、8 对同模式跨预算及 16 对 CPU 参考。`rows` 是各对可比较的步数之和，不是独立样本数。每对都比到首次预测不同的那一步为止，索引从 0 开始。任何配对的 top-1 分叉，或任一组内重复在相同历史下分数不同，都会在写出报告后退出 1。输入不完整或配置不符退出 2；报告不得覆盖旧文件。退出 0 也不要求不同引擎之间的所有分数完全一致。
+
 ## 验收限制
 
 只记录短上下文、文本、关闭引擎本地前缀缓存的离线探针。尚未验证长上下文稀疏选择、生产并发、整模 INT8 性能和对外服务。配置均保持实验状态。

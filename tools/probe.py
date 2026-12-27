@@ -228,6 +228,9 @@ def main():
     traces = parser.add_mutually_exclusive_group()
     traces.add_argument("--trace", type=Path, help="Save first request logits, layer samples and CPU profile")
     traces.add_argument("--trace-steps", type=Path, help="New directory for per-request AR or k=1 target decisions")
+    parser.add_argument(
+        "--matrix-member", action="store_true", help="Check the fixed TP8 C,C,A,C workload and hash all step traces"
+    )
     traces.add_argument("--trace-prefill", type=Path, help="Compare repeated FP16 prefill boundaries on all ranks")
     parser.add_argument(
         "--pad-qkvz", action="store_true", help="Only with --trace-prefill: pad local TP8 GDN QKVZ GEMMs to 64 rows"
@@ -283,6 +286,16 @@ def main():
         parser.error("--kv-cache-mib must be positive")
     if args.mtp and (args.trace or args.max_tokens < 2 or args.max_num_batched_tokens < 2):
         parser.error("--mtp requires at least two tokens, two batch slots and no --trace")
+    if args.matrix_member:
+        if __package__:
+            from . import verify_step_matrix
+        else:
+            import verify_step_matrix
+
+        try:
+            verify_step_matrix.member_name(args)
+        except ValueError as exc:
+            parser.error(str(exc))
     ri_error = verify_ri_moe_error(args)
     if ri_error:
         parser.error(ri_error)
@@ -528,6 +541,8 @@ def main():
             print(f"TRACE_WRITTEN {args.trace}", flush=True)
         label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
+    if args.matrix_member:
+        verify_step_matrix.seal(args)
     if args.check_projections:
         replies = engine.collective_rpc("check_frozen_projections", args=(args.check_fixed_k,))
         sites = dict(replies)
