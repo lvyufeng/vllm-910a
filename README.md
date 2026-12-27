@@ -1,0 +1,73 @@
+# vllm-910a
+
+**0.1.0.dev0 · 实验版。** 在第一代昇腾 910A（SoC 102）上运行 vLLM 0.35.0 和 vllm-ascend 的独立适配发行仓库。当前入口是 **Qwen4-35B-A3B 文本模型离线探针**，不是替换现有服务的安装包。不会自动安装驱动、切换系统 Python 或启动网络服务。
+
+这里维护可直接编辑的 [910A 模块](runtime/ascend910a/overlay/vllm_ascend/)、[有序小补丁](runtime/ascend910a/series) 和实验配置。构建时再从校验过的官方输入组装两棵 Python 包目录，保留上游模型、调度器和混合缓存。原 `910a-qwen` 的 0.30 实现和 CPU 数值参考留在下游，**构建和启动不依赖相邻仓库**。
+
+## 验证边界
+
+| 入口 | 范围 | 状态 |
+|---|---|---|
+| [AR](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/ar.env) | TP8、FP16、eager、单请求、总长 ≤128、无前缀缓存 | 真实权重短请求可运行；重复分数、专家选择有差异 |
+| [MTP](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env) | 同上，目标与草稿贪心、标准拒绝、k=1 | 能统计接受和拒绝，不代表逐步状态已对齐 |
+| PD、量化、长上下文 | 混合页复制已有 CPU 测试 | 不作为已验证部署档；旧栈性能不可套用 |
+
+详见[真机记录](docs/validation.md)与[版本记录](CHANGELOG.md)。
+
+## 不用 NPU：检查和构建
+
+从仓库根目录执行。需要 Linux、Bash、Python 3.12、GNU patch。可在 x86_64 上组装 ARM64 产物及检查元数据，不要在 x86_64 上导入其中的原生库。`PYTHON` 可指定 Python 解释器的绝对路径。
+
+```bash
+./build.sh --check                    # 校验版本、补丁清单，不下载
+./launcher.sh --validate-profiles
+./build.sh                            # 首次下载约 240 MB；输出到 build/runtime
+./build.sh --verify                   # 重新检查文件哈希、配方和插件元数据
+./run.sh tools/check_environment.py --metadata-only
+./launcher.sh --print-config --real --model /models/Qwen4-35B-A3B-vllm35 \
+  --profile experimental/8x910a/qwen4-35b-a3b/fp16/ar.env
+```
+
+离线场景可先 `./build.sh --fetch-only --cache /path/to/cache`，把缓存带到目标机器，再执行 `./build.sh --offline --cache /path/to/cache`。输入锁见 [PROJECT_RELEASE.env](PROJECT_RELEASE.env)，不以浮动的 `main` 构建。**不会覆盖已有输出**：再次构建可用 `./build.sh --output build/candidate`，再用 `./build.sh --verify --output build/candidate` 与 `VLLM_910A_RUNTIME="$PWD/build/candidate" ./run.sh tools/check_environment.py --metadata-only` 验证。
+
+需要独立安装时，从已验证产物复制到一个新的、可写的空闲路径（目录本身不能已存在）：
+
+```bash
+./install.sh --prefix "$HOME/opt/vllm-910a/0.1.0.dev0"
+# 如使用候选目录，在上面加 --runtime build/candidate。
+```
+
+安装目录可单独搬运，包含运行时、配置、启动和检测工具，不含权重、第三方依赖环境、补丁源码或本地配置。更新与回退采用并列版本目录，不在运行中的目录叠打补丁。参见[维护指南](docs/maintenance.md)。
+
+## 真机：只在已分配的 910A 上运行
+
+运行主机需 Linux aarch64、glibc ≥2.28、已匹配的驱动、CANN 9.3.0.P252、Python 3.12、torch 2.14.0+cpu、torch-npu 2.14.0 及文本推理所需的第三方包。[实测补充包列表](docs/ts87-deps35.txt)是一次环境记录，不是完整依赖锁。**不要用默认的 vLLM CUDA 依赖解析覆盖现有 torch。** 不要将其他版本的 vLLM、Triton 或临时 stub 混入环境。
+
+```bash
+# 在源码根或安装目录运行，按实际路径调整。
+source /usr/local/Ascend/cann-9.3.0.P252/set_env.sh
+export PYTHON=/path/to/ascend-venv/bin/python
+# 仅当第三方补充依赖不在上述解释器内时指定：
+# export VLLM_910A_DEPS=/path/to/verified-third-party-packages
+./run.sh tools/check_environment.py --device
+
+# 只对可信本地模型执行。新目录保留 mRoPE 和 MTP；跳过已有正确文本目录的生成。
+"$PYTHON" tools/prepare_qwen4_text_config.py --src /models/Qwen4-35B-A3B
+model=/models/Qwen4-35B-A3B-vllm35
+profiles=experimental/8x910a/qwen4-35b-a3b/fp16
+./launcher.sh --profile "$profiles/ar.env" --model "$model" --dummy --max-tokens 2
+./launcher.sh --profile "$profiles/ar.env" --model "$model" --real \
+  --prompt-ids 96328 102357 96878 --max-tokens 3 --repeat 2
+./launcher.sh --profile "$profiles/mtp1.env" --model "$model" --real \
+  --prompt-ids 760 6511 314 9338 369 --repeat 3 --interleave-ids 96328 102357 96878
+```
+
+启动器必须显式选择 `--real` 或 `--dummy`。两种模式均会使用本地模型配置和 tokenizer，启用了 `trust_remote_code`。`--init-only` 只构造引擎。`--trace` 只用于非投机、整段、真权重请求，指定新的 `.safetensors` 文件，记录首个请求的 rank 0 路由和 logits；同步开销会影响执行，不能据此测速。
+
+## 开发与容器
+
+在独立的 CPU 测试环境中安装 `torch`、`numpy`、`pytest`、`safetensors`，运行 `./tools/check-release.sh`；完成组装后运行 `./tools/check-release.sh --assembled`。该检查不会调用 NPU。性能、数值、回滚、PD 是独立的设备验收项。
+
+容器构建复用已验证的原生安装包。自行提供包含匹配的 CANN、Python、torch-npu、第三方包及 Bash 的 **linux/arm64** 基础镜像，镜像必须用 `@sha256:…` 固定。运行 `BASE_IMAGE='registry/name@sha256:实际摘要' ./docker/ascend910a/build-image.sh`。容器不自带宿主机驱动；运行环境需已设置 CANN 变量、映射所需设备并挂载可信模型。该路径尚未实机验收，不会推送镜像。
+
+本项目为独立适配，非官方发布。见 [LICENSE](LICENSE) 和 [NOTICE](NOTICE)。
