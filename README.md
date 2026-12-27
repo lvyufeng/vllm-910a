@@ -11,7 +11,7 @@
 | [AR](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/ar.env) | TP8、FP16、eager、单请求、总长 ≤128、无前缀缓存 | 真实权重短请求可运行；重复分数、专家选择有差异 |
 | [MTP](profiles/experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env) | 同上，目标与草稿贪心、标准拒绝、k=1 | 能统计接受和拒绝，不代表逐步状态已对齐 |
 | [PD 交接诊断](docs/pd.md) | TP4→TP4，单机先后启动，V1 混合缓存、私有文件 | 短样本逐字节回读及 8 个输出 ID 对齐；不是网络传输或常驻服务 |
-| [INT8 输出头](docs/int8-head.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数 | 八卡实际执行；有分叉，未测整模加速 |
+| [INT8 输出头](docs/int8-head.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数 | 同输入有翻转；[单开或与专家联合均未加速](docs/validation.md#tp8-eager-32-token-离线测速) |
 | [路由专家 W8A8](docs/int8-moe.md) | 可选本地编译，TP8 eager AR，保留 FP16 参数及共享专家 | 40 层同路由对照通过；[32 token 暖机吞吐低于 FP16](docs/validation.md#tp8-eager-32-token-离线测速) |
 | [图接口诊断](docs/graph.md) | 单卡固定形状，显式 model-RI 回放 | 原生捕获失败；已验证本地专家，未启用整模图 |
 | 长上下文 | 尚无新版整模验收 | 旧栈性能不可套用 |
