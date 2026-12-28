@@ -27,6 +27,7 @@ def copy_bundle(stage, runtime, cfg):
         "fast_worker_910a",
         "ri_decode_910a",
         "ri_pages_910a",
+        "ri_gdn_tail_910a",
         "probe_ri_pages_910a",
         "ri_segment_910a",
         "ri_order_910a",

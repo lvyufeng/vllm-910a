@@ -22,6 +22,11 @@ def add_options(parser):
     group.add_argument("--ri-gdn", action="store_true", help="Replay live GDN spans on private model-RI workspaces")
     group.add_argument("--ri-pages", metavar="DSO", help="Read and update physical GDN pages inside model-RI")
     group.add_argument(
+        "--ri-gdn-tail",
+        metavar="DSO",
+        help="Join GDN page transfers, gated norm and the TP output sum in one graph",
+    )
+    group.add_argument(
         "--ri-prompt", action="store_true", help="Run fresh GDN prompts in a 16-row recurrence graph"
     )
     group.add_argument(
@@ -71,6 +76,19 @@ def configuration(args):
         if "gdn" in options or args.ri_gdn:
             raise ValueError("--ri-pages cannot be combined with other GDN implementations")
         options["ri_pages"] = args.ri_pages
+    if args.ri_gdn_tail is not None:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            {"gdn", "ri_pages"} & options.keys()
+            or args.ri_gdn
+            or args.ri_projection
+            or args.tp_size not in (4, 8)
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError(
+                "--ri-gdn-tail needs TP4/8, unchunked 3..16 row prompts and exclusive GDN/projection hooks"
+            )
+        options["ri_gdn_tail"] = args.ri_gdn_tail
     if args.ri_experts is not None:
         if "moe" in options:
             raise ValueError("--ri-experts and --fused-moe are alternative expert implementations")
@@ -356,7 +374,7 @@ def validate_reports(replies, tp, options, verify, previous=None):
                     if "draft_calls" not in stats:
                         raise RuntimeError(f"Missing INT8 draft coverage on rank {rank}")
                     _check_int8(stats, prior, verify, rank, draft=True)
-            if name == "ri_pages" and (
+            if name in ("ri_pages", "ri_gdn_tail") and (
                 stats["sites"] != 30
                 or not 30 <= stats["graphs"] <= 60
                 or not stats["graphs"] <= stats["verify_calls"] <= calls
@@ -366,6 +384,17 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 or stats != reports[0][name]
             ):
                 raise RuntimeError(f"Incomplete or inconsistent GDN page coverage on rank {rank}: {stats}")
+            if name == "ri_gdn_tail":
+                prior = previous[rank][name] if previous else {}
+                if (
+                    stats["projections"] != calls
+                    or stats["prefills"] - prior.get("prefills", 0) != 30
+                    or (calls - last) % 30
+                    or stats["rows"] % 30
+                    or stats["graphs"] != (60 if calls < stats["rows"] < 2 * calls else 30)
+                    or stats["verify_calls"] != (calls if verify else stats["graphs"])
+                ):
+                    raise RuntimeError(f"Incomplete GDN tail coverage on rank {rank}: {stats}")
             if name == "ri_projection":
                 draft = options[name] == "mtp"
                 if (
@@ -422,7 +451,8 @@ class FastWorker:
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
         groups = (
-            {"ri_gdn", "gdn", "ri_pages"},
+            {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
+            {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
             {"ri_experts", "moe", "ri_int8", "ri_int8_mtp"},
         )
@@ -462,6 +492,10 @@ class FastWorker:
                     from ri_prompt_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
+                elif name == "ri_gdn_tail":
+                    from ri_gdn_tail_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, path, verify)
                 elif name == "ri_pages":
                     from ri_pages_910a import attach
 

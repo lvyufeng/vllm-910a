@@ -144,6 +144,10 @@ class _PagedRegion(_Region):
         self.step.copy_(torch.tensor(values, device="cpu", dtype=torch.int32))
 
     def compute(self):
+        self._transition()
+        self.commit(self)
+
+    def _transition(self):
         self.load(self)
         if len(self.wide) == 4:
             # Conditions must be full-sized on dav-c100. Never read a scalar
@@ -156,7 +160,6 @@ class _PagedRegion(_Region):
         self.wide[: len(self.window)].copy_(self.window)
         for i, value in enumerate(self.states):
             self.updates[i].copy_(value)
-        self.commit(self)
 
     def checked_replay(self, replay, layer, slots, offset, x, b, a):
         conv, state = self.pools
@@ -200,7 +203,7 @@ class PagedGdn:
         self.last = {}
         self.closed = False
 
-    def __call__(self, layer, slots, offset, x, b, a):
+    def _validate(self, layer, slots, offset, x, b, a):
         if self.closed or getattr(self.gdn, "_fused_ssm", None) is not None:
             raise RuntimeError("Inactive or conflicting GDN page replay")
         conv, state = layer.kv_cache
@@ -234,6 +237,10 @@ class PagedGdn:
             or layer.dt_bias.numel() != heads
         ):
             raise ValueError("Invalid Qwen4 paged recurrence inputs")
+
+    def __call__(self, layer, slots, offset, x, b, a):
+        self._validate(layer, slots, offset, x, b, a)
+        n = len(x)
         key = (id(layer), n)
         first = key not in self.graphs
         checking = first or self.verify

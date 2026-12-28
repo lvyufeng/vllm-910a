@@ -111,7 +111,7 @@ class _Region(_StreamBound):
         self.out.copy_(raw)
         self.window.copy_(window[1:])
 
-    def check(self, layer, conv, state, x, b, a, offset, spec):
+    def reference(self, layer, conv, state, x, b, a, offset, spec):
         # Use current (not staged) inputs and the unmodified state transition.
         reference = SimpleNamespace(
             tp_size=layer.tp_size,
@@ -137,7 +137,10 @@ class _Region(_StreamBound):
         )
         if not spec:
             states.append(ssm)
-        expected = (result, window[: len(self.window)], *states)
+        return result, window[: len(self.window)], *states
+
+    def check(self, layer, conv, state, x, b, a, offset, spec):
+        expected = self.reference(layer, conv, state, x, b, a, offset, spec)
         got = (self.out, self.window, *self.states)
         for j, (value, ref) in enumerate(zip(got, expected, strict=True)):
             if not _bitwise_equal(value.to(ref.dtype), ref) or not torch.isfinite(ref.cpu()).all():

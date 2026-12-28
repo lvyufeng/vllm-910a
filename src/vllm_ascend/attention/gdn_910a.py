@@ -329,6 +329,13 @@ def _forward_spec(layer, md, conv_buf, ssm, mixed_qkv, b, a, z, core_attn_out):
         spec_out = torch.empty(spec_total, heads, dv, dtype=torch.float32, device=mixed_qkv.device)
 
     # Process all state updates only after metadata and slots are validated.
+    tail = getattr(layer, "_ri_gdn_tail_910a", None)
+    if tail is not None:
+        if has_non_spec or num_spec != 1 or len(spec_rows) != 1 or spec_rows[0][:2] != (0, n) or n != len(mixed_qkv):
+            raise ValueError("GDN tail requires a single unpadded verification span")
+        _, _, slots, acc = spec_rows[0]
+        tail(slots, acc - 1, mixed_qkv, b, a, z, core_attn_out)
+        return
     for start, end, slots, acc in spec_rows:
         offset = acc - 1
 
@@ -430,6 +437,12 @@ def forward_core_910a(layer, mixed_qkv, b, a, core_attn_out, z=None, *, metadata
         return
 
     segments = _segments(md, len(ssm))
+    tail = getattr(layer, "_ri_gdn_tail_910a", None)
+    if tail is not None and not md.num_prefills:
+        if n != 1 or len(mixed_qkv) != n or len(segments) != 1 or segments[0][:2] != (0, 1):
+            raise ValueError("GDN tail requires a single AR step")
+        tail((segments[0][2],), 0, mixed_qkv, b, a, z, core_attn_out)
+        return
     for start, end, slot, initial in segments:
         if start == end:
             continue
