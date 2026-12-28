@@ -10,6 +10,25 @@ from copy import copy
 import torch
 
 
+def fixed_sum_256(terms):
+    """Pair the halves at each stage without a cross-core FP32 reduction."""
+    if terms.dtype != torch.float32 or terms.shape[-1] != 256:
+        raise ValueError("Expected 256 FP32 terms per QSA head")
+    while terms.shape[-1] > 1:
+        left, right = terms.chunk(2, dim=-1)
+        terms = left + right
+    return terms.squeeze(-1)
+
+
+def short_qk_mean_square(x):
+    # Only the TP8 target QSA norms opt in. Keep the prior path for large
+    # execution batches, including profiling and padded dummy rows.
+    squares = x.square()
+    if x.ndim == 3 and 1 <= len(x) <= 16 and x.shape[1] in (1, 2) and x.shape[-1] == 256:
+        return fixed_sum_256(squares).unsqueeze(-1) * (1.0 / 256)
+    return squares.mean(-1, keepdim=True)
+
+
 def host_metadata(metadata, forward_cache):
     """Copy only read-only index fields, once per shared group and forward.
 
@@ -133,7 +152,9 @@ def select(query, cache, metadata, budget, ratio, out):
     return out
 
 
-def attend(query, key, value, metadata, selected, requests, logical, lengths, scale, out, *, dense_width=0):
+def attend(
+    query, key, value, metadata, selected, requests, logical, lengths, scale, out, *, dense_width=0, fixed_qk=False
+):
     """Paged grouped-query attention; do not touch masked, stale or future KV."""
     n = metadata.num_actual_tokens
     table = metadata.block_table.cpu().long()
@@ -141,6 +162,14 @@ def attend(query, key, value, metadata, selected, requests, logical, lengths, sc
     # In the short-context case select() emitted the entire prefix. Avoid
     # a device round trip through the 2048+3 entry selection scratch buffer.
     dense = dense_width > 0 and max(lens, default=0) <= dense_width
+    use_tree = (
+        fixed_qk
+        and dense
+        and 1 <= n <= 16
+        and max(lens, default=0) <= 128
+        and query.shape[1:] == (2, 256)
+        and key.shape[2:] == (1, 256)
+    )
     ids = None if dense else selected[:n].cpu().long()
     out.zero_()
     for i in range(n):
@@ -161,7 +190,8 @@ def attend(query, key, value, metadata, selected, requests, logical, lengths, sc
             k = _gather(key, table[req], row).float()
             v = _gather(value, table[req], row).float()
         q = query[i].float().reshape(key.shape[2], -1, key.shape[-1])
-        scores = (q[None] * k[:, :, None]).sum(-1) * scale
+        products = q[None] * k[:, :, None]
+        scores = (fixed_sum_256(products) if use_tree else products.sum(-1)) * scale
         prob = scores.softmax(0)
         out[i].copy_((prob[..., None] * v[:, :, None]).sum(0).reshape_as(out[i]))
     return out

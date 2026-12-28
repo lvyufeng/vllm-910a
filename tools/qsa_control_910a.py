@@ -87,11 +87,11 @@ def _scores(q, k, scale, fixed):
     return (_sum256(products) if fixed else products.sum(-1)) * scale
 
 
-def _prefix(q, k, v, scale, fixed):
+def _prefix(q, k, v, scale, fixed, *, serial_values=True):
     scores = _scores(q, k, scale, fixed)
     prob = scores.softmax(0)
     values = prob[..., None] * v.float()[:, :, None]
-    if fixed:
+    if fixed and serial_values:
         output = values[0]
         for i in range(1, len(values)):
             output = output + values[i]
@@ -131,6 +131,9 @@ def replay(attn, records, repeats=64):
     if not 2 <= repeats <= 64 or attn.indexer.skip_topk or attn.indexer.token_topk < n or attn.impl.scale != 1 / 16:
         raise ValueError("Expected a short dense TP8 causal prefix with scale 1/16")
     data = operands(records, n)
+    fixed_qk = getattr(attn, "_910a_fixed_qk", False)
+    if any(getattr(norm, "_910a_fixed_qk", False) != fixed_qk for norm in (attn.q_norm, attn.k_norm)):
+        raise ValueError("Inconsistent QSA norm and attention reduction flags")
     device = attn.q_norm.weight.device
     results = {}
     for name in ("q", "k"):
@@ -142,8 +145,8 @@ def replay(attn, records, repeats=64):
             raise ValueError("Invalid QSA norm configuration")
         t = data[name + "_input"].double()
         ref = (t * torch.rsqrt(t.square().mean(-1, keepdim=True) + eps) * (1 + w.cpu().double())).flatten(1)
-        for method in ("original", "tree"):
-            samples = [(layer(x) if method == "original" else _norm(x, w, eps)).flatten(1) for _ in range(repeats)]
+        for method in ("module", "tree"):
+            samples = [(layer(x) if method == "module" else _norm(x, w, eps)).flatten(1) for _ in range(repeats)]
             results[name + "_norm." + method] = _stats(samples, ref, data[name + "_norm"])
     q, k, v = [data[name].view(n, -1, 256).to(device, copy=True) for name in ("q", "k", "v")]
     for i in range(n):
@@ -161,13 +164,15 @@ def replay(attn, records, repeats=64):
             [fixed_scores.softmax(0) for _ in range(repeats)], fixed_scores.cpu().double().softmax(0)
         )
         results[f"{i}.sum_only"] = _stats([terms.sum(0) for _ in range(repeats)], terms.cpu().double().sum(0))
-        for fixed in (False, True):
-            rows = [_prefix(query, key, value, 1 / 16, fixed) for _ in range(repeats)]
+        for method in ("original", "qk_only", "tree"):
+            rows = [
+                _prefix(query, key, value, 1 / 16, method != "original", serial_values=method == "tree")
+                for _ in range(repeats)
+            ]
             for j, (name, ref) in enumerate(
                 zip(("scores", "prob", "sum", "out"), (scores, prob, out, out), strict=True)
             ):
                 live = data["pre_gate"][i].view_as(out) if name == "out" else None
-                method = "tree" if fixed else "original"
                 results[f"{i}.{name}.{method}"] = _stats([r[j] for r in rows], ref, live)
     y, g = (data[name].to(device, copy=True) for name in ("pre_gate", "gate"))
     results["gate"] = _stats(
@@ -175,4 +180,4 @@ def replay(attn, records, repeats=64):
         data["pre_gate"].double() * data["gate"].double().sigmoid(),
         data["gated"],
     )
-    return dict(rows=n, repeats=repeats, results=results)
+    return dict(rows=n, repeats=repeats, fixed_qk=fixed_qk, results=results)

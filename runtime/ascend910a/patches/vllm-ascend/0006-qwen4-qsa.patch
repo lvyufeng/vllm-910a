@@ -68,7 +68,7 @@ index f851db5..4e3123c 100644
          indexer_format = getattr(self, "qsa_indexer_format", None)
          kwargs: dict[str, Any] = {}
          if indexer_format is not None:
-@@ -1248,6 +1272,18 @@ class AscendQSAImpl(AttentionImplBase[Any]):
+@@ -1248,6 +1272,19 @@ class AscendQSAImpl(AttentionImplBase[Any]):
              raise NotImplementedError(
                  "Ascend QSA GBSA attention needs the indexer metadata; call it through AscendQwen4ExpQSAAttention."
              )
@@ -83,11 +83,12 @@ index f851db5..4e3123c 100644
 +            return attend(
 +                query, key, value, attn_metadata, layer.topk_indices_buffer, token_to_req,
 +                logical_positions, seq_lens, self.scale, output, dense_width=dense_width,
++                fixed_qk=getattr(layer, "_910a_fixed_qk", False),
 +            )
          return self._dispatch_qsa(
              layer,
              query,
-@@ -1532,6 +1568,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
+@@ -1532,6 +1569,8 @@ class AscendQSAMetadataBuilder(upstream_qsa.Qwen4ExpQSAMetadataBuilder):
          prepared_metadata_ids: set[int],
      ) -> None:
          """Prepare shared QSA inputs after all cache metadata has been built."""
@@ -96,7 +97,7 @@ index f851db5..4e3123c 100644
          from vllm_ascend.models.qwen4_exp.attention_dispatch import prepare_qsa_union_batches
 
          try:
-@@ -2392,6 +2430,17 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+@@ -2392,6 +2431,24 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
          self.is_mtp_qsa = "mtp" in prefix.split(".")
          self.qsa_kv_format = kv_format
          self.indexer.configure_cache_format(indexer_format)
@@ -111,10 +112,17 @@ index f851db5..4e3123c 100644
 +            self.indexer.compressed_key_cache.dtype = torch.float16
 +            self.use_fused_qsa_prepare = False
 +            self.indexer.use_fused_pre_indexer = False
++            self._910a_fixed_qk = (
++                not self.is_mtp_qsa and vllm_config.parallel_config.tensor_parallel_size == 8
++                and vllm_config.model_config.max_model_len <= 128
++                and (self.num_heads, self.num_kv_heads, self.head_dim) == (2, 1, 256)
++            )
++            self.q_norm._910a_fixed_qk = self._910a_fixed_qk
++            self.k_norm._910a_fixed_qk = self._910a_fixed_qk
          parallel = vllm_config.parallel_config
          kv_role = getattr(getattr(vllm_config, "kv_transfer_config", None), "kv_role", None)
          self.indexer.qli_read64_prefill = kv_role == "kv_producer"
-@@ -2900,6 +2949,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+@@ -2900,6 +2957,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
          side_metadata = metadata[self.indexer.raw_key_cache.prefix]
          if side_metadata.num_actual_tokens != num_tokens:
              raise RuntimeError("QSA main and side metadata token counts disagree")

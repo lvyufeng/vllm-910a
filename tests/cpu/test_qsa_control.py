@@ -76,9 +76,9 @@ def test_replay_observes_local_causal_prefix_and_restores_hooks(n):
     assert torch.equal(records["0.layer.3.qsa.q_norm"][:, 0], -records["0.layer.3.qsa.q"][:, 0])
     report = control.replay(attn, records, repeats=3)
     assert report["rows"] == n and report["repeats"] == 3
-    assert len(report["results"]) == 5 + 10 * n
+    assert len(report["results"]) == 5 + 14 * n and not report["fixed_qk"]
     assert all(v["variants"] == 1 for v in report["results"].values())
-    for name in ("gate", "q_norm.original", "k_norm.original", *(f"{i}.out.original" for i in range(n))):
+    for name in ("gate", "q_norm.module", "k_norm.module", *(f"{i}.out.original" for i in range(n))):
         assert report["results"][name]["matches_live"] == 3
     assert attn.runs == 1 and all(torch.equal(original[k], t) for k, t in records.items())
     json.dumps(report, allow_nan=False)
@@ -90,6 +90,11 @@ def test_replay_refuses_wrong_layout_or_history():
     with pytest.raises(ValueError, match="dense"):
         control.replay(attn, records, 3)
     attn.indexer.skip_topk = False
+    attn._910a_fixed_qk = True
+    with pytest.raises(ValueError, match="reduction flags"):
+        control.replay(attn, records, 2)
+    attn.q_norm._910a_fixed_qk = attn.k_norm._910a_fixed_qk = True
+    assert control.replay(attn, records, 2)["fixed_qk"]
     records["0.layer.3.qsa.gate"][0, 0] += 4
     with pytest.raises(ValueError, match="layout"):
         control.replay(attn, records, 2)
@@ -108,3 +113,14 @@ def test_tree_pairing_and_digest_variants():
     assert torch.equal(control._sum256(x), parts[0])
     stats = control._stats([x, x, x + 1], x.double(), x)
     assert stats["variants"] == 2 and stats["matches_live"] == 2 and stats["changed"] == x.numel()
+
+
+def test_qk_only_keeps_original_value_reduction():
+    g = torch.Generator().manual_seed(42)
+    q = torch.randn(1, 2, 256, generator=g).half()
+    k, v = torch.randn(2, 7, 1, 256, generator=g).half()
+    scores, prob, summed, rounded = control._prefix(q, k, v, 1 / 16, True, serial_values=False)
+    tree = control._prefix(q, k, v, 1 / 16, True)
+    assert torch.equal(tree[0], scores) and torch.equal(tree[1], prob)
+    assert torch.equal(summed, (prob[..., None] * v.float()[:, :, None]).sum(0))
+    assert torch.equal(rounded, summed.half())

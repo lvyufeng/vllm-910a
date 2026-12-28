@@ -149,3 +149,96 @@ def test_dense_prefix_uses_only_live_pages_and_respects_sparse_boundary(hnd):
     meta.block_table[0, 1] = 0
     with pytest.raises(ValueError, match="missing QSA page"):
         qsa.attend(q, k, v, meta, None, *args, torch.empty_like(q), dense_width=6)
+
+
+def _independent_sum(x):
+    terms = list(x.unbind(-1))
+    while len(terms) > 1:
+        half = len(terms) // 2
+        terms = [terms[i] + terms[i + half] for i in range(half)]
+    return terms[0]
+
+
+@pytest.mark.parametrize("heads", [1, 2])
+@pytest.mark.parametrize("n", [1, 4, 5, 16])
+def test_short_norm_reduces_each_head_independently(heads, n):
+    x = torch.randn((n, heads, 512), generator=torch.Generator().manual_seed(42))[:, :, ::2]
+    ref = _independent_sum(x.square()).unsqueeze(-1) / 256
+    assert torch.equal(qsa.short_qk_mean_square(x), ref)
+    assert torch.equal(qsa.short_qk_mean_square(x[:1]), ref[:1])
+    torch.testing.assert_close(ref.double(), x.double().square().mean(-1, keepdim=True), rtol=3e-7, atol=0)
+
+
+def test_unrelated_norm_shapes_do_not_use_tree(monkeypatch):
+    for bad in [torch.ones(1, 128), torch.ones(1, 256).half()]:
+        with pytest.raises(ValueError, match="256 FP32"):
+            qsa.fixed_sum_256(bad)
+    monkeypatch.setattr(qsa, "fixed_sum_256", lambda _: pytest.fail("unexpected tree"))
+    for shape in [(0, 2, 256), (17, 2, 256), (3, 4, 256), (3, 256), (5, 1, 128)]:
+        x = torch.randn(shape)
+        assert torch.equal(qsa.short_qk_mean_square(x), x.square().mean(-1, keepdim=True))
+
+
+@pytest.mark.parametrize(
+    "n,history,width,enabled,expected",
+    [
+        (1, 128, 2048, True, True),
+        (5, 5, 2048, True, True),
+        (16, 31, 2048, True, True),
+        (5, 5, 2048, False, False),
+        (17, 18, 2048, True, False),
+        (1, 129, 2048, True, False),
+        (5, 5, 0, True, False),
+        (5, 5, 4, True, False),
+    ],
+)
+def test_short_qk_paged_prefix_and_fallbacks(monkeypatch, n, history, width, enabled, expected):
+    # Allocate non-adjacent pages and leave the remainder poisoned. Do not
+    # replace the value reduction or read masked rows to make the test pass.
+    rng = torch.Generator().manual_seed(31)
+    k, v = torch.randn((2, history, 1, 256), generator=rng).half()
+    q = torch.randn((n, 2, 256), generator=rng).half()
+    pages = torch.arange(10, 1, -1)
+    idx = torch.arange(history)
+    slots = pages[idx // 16] * 16 + idx % 16
+    slab = torch.full((11, 3, 16, 1, 256), float("nan"), dtype=torch.half)
+    key, value = slab[:, 0], slab[:, 1]
+    qsa.store(key, slots, k)
+    qsa.store(value, slots, v)
+    before = slab.view(torch.int16).clone()
+    meta = NS(num_actual_tokens=n, block_table=pages[None])
+    pos = torch.arange(history - n, history)
+    selected = None if width >= history else idx[None].expand(n, -1)
+    actual_calls = []
+    reduce = qsa.fixed_sum_256
+
+    def record(terms):
+        actual_calls.append(len(terms))
+        return reduce(terms)
+
+    monkeypatch.setattr(qsa, "fixed_sum_256", record)
+    out = qsa.attend(
+        q,
+        key,
+        value,
+        meta,
+        selected,
+        torch.zeros_like(pos),
+        pos,
+        torch.tensor([history]),
+        1 / 16,
+        torch.empty_like(q),
+        dense_width=width,
+        fixed_qk=enabled,
+    )
+    assert actual_calls == ((pos + 1).tolist() if expected else [])
+    assert torch.equal(before, slab.view(torch.int16))
+    for i, count in enumerate((pos + 1).tolist()):
+        terms = q[i].float() * k[:count].float()
+        scores = (_independent_sum(terms) if expected else terms.sum(-1)) / 16
+        y = (scores.softmax(0)[..., None] * v[:count].float()).sum(0)
+        assert torch.equal(out[i], y.half())
+        ref = (q[i].double() * k[:count].double()).sum(-1) / 16
+        torch.testing.assert_close(
+            y.double(), (ref.softmax(0)[..., None] * v[:count].double()).sum(0), atol=2e-6, rtol=1e-5
+        )

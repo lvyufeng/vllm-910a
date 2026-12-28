@@ -32,7 +32,7 @@ index 1747802..c7b9cf0 100644
  from vllm_ascend.ops.triton.layernorm_gated import layer_norm_fwd_npu
  from vllm_ascend.utils import enable_custom_op, vllm_version_is
 
-@@ -127,6 +128,16 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
+@@ -127,6 +128,22 @@ class AscendGemmaRMSNorm(GemmaRMSNorm):
      ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
          import torch_npu
 
@@ -42,7 +42,13 @@ index 1747802..c7b9cf0 100644
 +            t = x.float()
 +            if residual is not None:
 +                t = t + residual.float()
-+            scaled = t * torch.rsqrt(t.square().mean(-1, keepdim=True) + self.variance_epsilon)
++            if residual is None and getattr(self, "_910a_fixed_qk", False):
++                from vllm_ascend.models.qwen4_exp.qsa_910a import short_qk_mean_square
++
++                mean = short_qk_mean_square(t)
++            else:
++                mean = t.square().mean(-1, keepdim=True)
++            scaled = t * torch.rsqrt(mean + self.variance_epsilon)
 +            result = (scaled * (self.weight.float() + 1.0)).to(x.dtype)
 +            return result if residual is None else (result, t.to(residual.dtype))
 +
