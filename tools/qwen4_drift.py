@@ -779,6 +779,18 @@ class PrefillWorker:
     def destroy_worker_extension(self):
         self.finish_qwen4_prefill()
 
+    def check_frozen_ple(self):
+        if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
+            raise RuntimeError("PLE requires a completed first decode and no active hooks")
+        if __package__:
+            from .qwen4_first_decode import replay_ple
+        else:
+            from qwen4_first_decode import replay_ple
+        from vllm_ascend.models.qwen4_exp import ple_ops_910a
+
+        ple = self.model_runner.get_model().model.layers[1].ple
+        return self.rank, replay_ple(ple, self._prefill_baseline, ple_ops_910a, _digest)
+
     def check_frozen_qsa(self):
         if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
             raise RuntimeError("QSA requires a completed baseline and no active hooks")

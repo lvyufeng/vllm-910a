@@ -51,6 +51,7 @@ def workload_name(args):
                 args.cube_layers,
                 args.cube_ba,
                 args.first_decode,
+                args.check_ple,
                 args.check_qsa,
                 args.scale_short_hc,
                 args.band_short_hc,

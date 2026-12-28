@@ -240,3 +240,30 @@ def test_incompatible_control_rejected_before_engine(monkeypatch, tmp_path, caps
         probe.main()
     assert error.value.code == 2 and "--first-decode requires" in capsys.readouterr().err
     assert not (tmp_path / "dest").exists()
+
+
+def test_ple_gate_replay_is_posthoc_and_frozen():
+    ops = load_overlay("models/qwen4_exp/ple_ops_910a.py")
+    rng = torch.Generator().manual_seed(910)
+    kv, x = [torch.randn(1, n, generator=rng).half() for n in (10240, 8192)]
+    weights = torch.randn(3, 8192, generator=rng).half()
+    layers = [NS(weight=w, eps=1e-6) for w in weights]
+    ple = NS(norm_key=layers[0], norm_query=layers[1], norm_conv=layers[2])
+    gate, conv = ops.ple_gate_910a(*kv.split([8192, 2048], -1), x, *weights, 1e-6)
+    values = dict(input=x, kv=kv, gate=gate, conv_input=conv)
+    records = {"1.layer.1.ple." + name: t for name, t in values.items()}
+    fingerprints = {name: drift._digest(t) for name, t in values.items()}
+    result = decode.replay_ple(ple, records, ops, drift._digest, 3)
+    assert result["inputs"] == fingerprints == {name: drift._digest(t) for name, t in values.items()}
+    cases = result["results"]
+    assert cases["module"]["conv_input"]["matches_live"] == 3
+    assert cases["module"]["gate"] == cases["original"]["gate"]
+    assert cases["both"] == cases["frozen_tree"]
+    assert cases["norm_only"] == cases["frozen_sum"]
+    assert cases["dot_only"]["products"] == cases["original"]["products"]
+    assert all(stage["variants"] == 1 for case in cases.values() for stage in case.values())
+    with pytest.raises(RuntimeError, match="no active hooks"):
+        drift.PrefillWorker().check_frozen_ple()
+    kv[0, 0] = float("nan")
+    with pytest.raises(ValueError, match="operand"):
+        decode.replay_ple(ple, records, ops, drift._digest, 3)

@@ -267,6 +267,7 @@ def main():
         action="store_true",
         help="With full-depth Cube prefill: also trace one actual greedy AR decode and its GDN state",
     )
+    parser.add_argument("--check-ple", action="store_true", help="Replay frozen PLE after --first-decode")
     parser.add_argument(
         "--check-qsa",
         action="store_true",
@@ -400,6 +401,8 @@ def main():
         parser.error("--band-short-hc requires --scale-short-hc")
     if args.check_qsa and not args.cube_prefill:
         parser.error("--check-qsa requires --cube-prefill")
+    if args.check_ple and not args.first_decode:
+        parser.error("--check-ple requires --first-decode")
     if args.first_decode and (
         not args.cube_prefill
         or args.cube_layers != 40
@@ -658,6 +661,13 @@ def main():
         verify_step_matrix.seal(args)
     if args.cube_steps is not None:
         verify_cube_steps.seal(args, cube_sources, cube_reports)
+    if args.check_ple:
+        replies = engine.collective_rpc("check_frozen_ple")
+        by_rank = dict(replies)
+        if len(replies) != 8 or set(by_rank) != set(range(8)):
+            raise RuntimeError("Incomplete PLE replay")
+        for rank in range(8):
+            print("FROZEN_PLE", json.dumps(dict(rank=rank, **by_rank[rank]), allow_nan=False), flush=True)
     if args.check_qsa:
         replies = engine.collective_rpc("check_frozen_qsa")
         by_rank = dict(replies)

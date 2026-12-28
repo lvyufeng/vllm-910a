@@ -133,3 +133,106 @@ def check_layer(records, layer, chunks, digest):
                 saved
             ) != digest(resumed):
                 raise ValueError(f"GDN {field} history discontinuity in layer {layer}")
+
+
+def _ple_dot(x):
+    """Fixed tree on each stream; no reassociation between HC streams."""
+    while x.shape[-1] > 1:
+        a, b = x.chunk(2, -1)
+        x = a + b
+    return x.squeeze(-1)
+
+
+def _ple_stages(key, query, value, nk, nq, eps, mean, fixed_dot, products=None):
+    # Mirror every materialized FP16 boundary, including the rounded product.
+    km, qm = mean(key), mean(query)
+    k = (key * torch.rsqrt(km + eps) * (1 + nk)).half()
+    q = (query * torch.rsqrt(qm + eps) * (1 + nq)).half()
+    terms = (k.float() * q.float()).half() if products is None else products
+    total = _ple_dot(terms.float()) if fixed_dot else terms.float().sum(-1)
+    dot = total.half().float()
+    d = (dot / (2048**0.5)).half().float()
+    sign = torch.where(d < 0, -1.0, torch.where(d > 0, 1.0, 0.0))
+    magnitude = torch.sqrt(torch.clamp(d.abs(), min=1e-6)).half()
+    g = torch.sigmoid(sign * magnitude).half().float()
+    gated = (g.unsqueeze(-1) * value).half().flatten(1)
+    return dict(k_mean=km, q_mean=qm, k=k, q=q, products=terms, total=total, dot=dot, scale=g, gate=gated)
+
+
+@torch.inference_mode()
+def replay_ple(ple, records, ops, digest, repeats=64):
+    """No cache access. Replay copies of the first real decode row after detaching all hooks."""
+    tag = "1.layer.1.ple."
+    data = {name: records[tag + name] for name in ("input", "kv", "gate", "conv_input")}
+    for name, t in data.items():
+        if (
+            t.shape != (1, 10240 if name == "kv" else 8192)
+            or t.device.type != "cpu"
+            or t.dtype != torch.half
+            or not torch.isfinite(t).all()
+        ):
+            raise ValueError(f"Unexpected PLE replay operand {name}")
+    eps = ple.norm_key.eps
+    weights = [layer.weight.detach() for layer in (ple.norm_key, ple.norm_query, ple.norm_conv)]
+    device = weights[0].device
+    if (
+        not 2 <= repeats <= 64
+        or not 0 < eps < 1
+        or any(t.device != device or t.numel() != 8192 or not torch.isfinite(t.cpu()).all() for t in weights)
+    ):
+        raise ValueError("Invalid PLE replay configuration")
+    key, value = data["kv"].to(device, copy=True).split([8192, 2048], -1)
+    hidden = data["input"].to(device, copy=True)
+    k, q, v = [t.float().reshape(1, -1, 2048) for t in (key, hidden, value)]
+    nk, nq = (w.float().reshape(4, 2048) for w in weights[:2])
+    args = (k, q, v, nk, nq, eps)
+
+    def plain(x):
+        return (x * x).mean(-1, keepdim=True)
+
+    def stats(values, live=None):
+        host = torch.stack(values).cpu().contiguous()
+        if not torch.isfinite(host).all():
+            raise ValueError("Non-finite PLE replay")
+        hashes = [digest(t) for t in host]
+        result = dict(variants=len(set(hashes)), first=hashes[0], changed=int((host != host[0]).any(0).sum()))
+        if live is not None:
+            result.update(matches_live=hashes.count(digest(live)))
+        return result
+
+    direct = [ops.ple_gate_910a(key, value, hidden, *weights, eps) for _ in range(repeats)]
+    results = {
+        "module": {
+            name: stats([row[j] for row in direct], data[name]) for j, name in enumerate(("gate", "conv_input"))
+        }
+    }
+    terms = _ple_stages(*args, ops._mean_square, True)["products"]
+    for mode, mean, tree, frozen in (
+        ("original", plain, False, False),
+        ("norm_only", ops._mean_square, False, False),
+        ("dot_only", plain, True, False),
+        ("both", ops._mean_square, True, False),
+        ("frozen_sum", ops._mean_square, False, True),
+        ("frozen_tree", ops._mean_square, True, True),
+    ):
+        samples = [_ple_stages(*args, mean, tree, terms if frozen else None) for _ in range(repeats)]
+        metrics = {name: stats([s[name] for s in samples], data.get(name)) for name in samples[0]}
+        products = torch.stack([s["products"] for s in samples]).cpu().double()
+        total = torch.stack([s["total"] for s in samples]).cpu().double()
+        error = (total - products.sum(-1)).abs()
+        if (error > products.abs().sum(-1) * 2e-5 + 1e-7).any():
+            raise ValueError("PLE dot outside FP64 guard")
+        metrics["total"]["max_abs_to_fp64"] = float(error.max())
+        for name, x in (("k_mean", k), ("q_mean", q)):
+            reference = x.cpu().double().square().mean(-1, keepdim=True)
+            actual = torch.stack([s[name] for s in samples]).cpu().double()
+            torch.testing.assert_close(actual, reference.expand_as(actual), rtol=2e-5, atol=1e-10)
+            metrics[name]["max_abs_to_fp64"] = float((actual - reference).abs().max())
+        results[mode] = metrics
+    return dict(
+        repeats=repeats,
+        eps=eps,
+        weights=[digest(w.cpu().contiguous()) for w in weights],
+        inputs={k: digest(t) for k, t in data.items()},
+        results=results,
+    )
