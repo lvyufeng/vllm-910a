@@ -84,6 +84,8 @@ done
 
 要排查第一个预测前的分数波动，使用[逐层预填充对照](docs/drift.md)。这是 `tools/probe.py` 的独立选项 `--trace-prefill`，与上述两种记录模式互斥。`--check-short-cube` 只在生成后做[冻结输入对照](docs/short-projection.md)，不会回填。`--cube-prefill` 会[临时替换前四层的投影](docs/short-projection.md#临时改变前四层的预填充)，可再加 `--check-qsa` 观察[第 3 层注意力](docs/drift.md#第-3-层注意力的首处差异)，也可扩至[目标模型全层](docs/short-projection.md#ts-87-全层与-ba-实测)。
 
+在全层投影对照中加 `--cube-ba --first-decode` 可[核对第一个解码位置](docs/drift.md#首个解码位置的逐层对照)的真实输入、GDN 与 PLE 交接和专家权重转换。`--check-ple` 仅在这组请求结束后复算门控。
+
 `--cube-steps` 只与 `--trace-steps` 配合，单独做[全层投影八步对照](docs/short-projection.md#将全层对照延伸到八步生成)。验收默认路径时不要使用这些诊断开关，另跑[四组多步重复性检查](docs/validation.md#四组多步重复性检查)。
 
 ## 开发与容器

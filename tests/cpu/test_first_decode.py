@@ -130,7 +130,7 @@ def test_live_cache_handoff_only_reads_active_history(transposed):
         decode.check_layer(records, 0, [5, 1], drift._digest)
 
 
-def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
+def _decode_reports(tmp_path):
     reports(tmp_path, layers=40, ba=True, chunks=(5, 1))
     for t in [1, 2]:
         for rank in range(8):
@@ -148,6 +148,15 @@ def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
                 add(f"{i}.input_ids", [n], "int32", drift._digest(torch.tensor(ids, dtype=torch.int32)))
                 add(f"{i}.positions", [3, n], "int64", drift._digest(torch.arange(5 * i, 5 * i + n).repeat(3, 1)))
                 rows.extend(r for r in old if r["name"].startswith(f"{i}.layer."))
+                ple = f"{i}.layer.1.ple."
+                for field in ("input", "gate", "conv_input", "output"):
+                    add(ple + field, [n, 8192])
+                for field in ("embedding", "kv_input"):
+                    add(ple + field, [n, 2048])
+                add(ple + "kv", [n, 10240])
+                if i:
+                    add(ple + "state_in", [9, 8192])
+                add(ple + "state_out", [9, 8192], value="b" * 32 if i else "a" * 32)
                 for j in range(40):
                     tag = f"{i}.layer.{j}."
                     for name, k, dtype in [
@@ -159,10 +168,13 @@ def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
                     ]:
                         add(tag + name, [n, k], dtype)
                     if j % 4 != 3:
-                        for field in ["conv", "state"]:
-                            add(tag + "gdn." + field + "_out", [2, 4])
+                        for field, shape, dtype in (
+                            ("conv", [3, 1024], "float16"),
+                            ("state", [4, 128, 128], "float32"),
+                        ):
+                            add(tag + "gdn." + field + "_out", shape, dtype, f"{rank + i:032x}")
                             if i:
-                                add(tag + "gdn." + field + "_in", [2, 4])
+                                add(tag + "gdn." + field + "_in", shape, dtype, f"{rank:032x}")
                 add(f"{i}.head.input", [1, 2048])
                 if rank == 0:
                     add(f"{i}.head.logits", [1, 248320])
@@ -175,6 +187,10 @@ def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
                         row.update(digest="c" * 32, changed=1, max_abs=0.00390625)
             report["rows"] = rows
             p.write_text(json.dumps(report))
+
+
+def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
+    _decode_reports(tmp_path)
     with pytest.raises(ValueError, match="Unexpected first decode"):
         verify.audit(tmp_path, 40, True)
     out = verify.audit(tmp_path, 40, True, True)
@@ -192,6 +208,33 @@ def test_rank_summaries_count_both_logits_and_validate_gate_sources(tmp_path):
             row.update(digest="d" * 32, changed=1, max_abs=1)
     p.write_text(json.dumps(report))
     with pytest.raises(ValueError, match="Discontinuous"):
+        verify.audit(tmp_path, 40, True, True)
+
+
+@pytest.mark.parametrize(
+    "field,update,reason",
+    [
+        ("1.layer.1.ple.state_in", {"digest": "f" * 32}, "Discontinuous"),
+        ("1.layer.1.ple.state_out", {"shape": [8, 8192]}, "layout"),
+        ("1.layer.1.ple.kv", {"dtype": "torch.float32"}, "layout"),
+        ("1.layer.1.gdn.state_out", {"dtype": "torch.float16"}, "layout"),
+        ("0.layer.38.gdn.conv_out", {"shape": [1024, 3]}, "layout"),
+        ("1.input_ids", {"dtype": "torch.float32"}, "layout"),
+        ("1.layer.1.experts.ids", {"dtype": "torch.float32"}, "layout"),
+    ],
+)
+def test_decode_rejects_consistently_invalid_evidence(tmp_path, field, update, reason):
+    # All reports have the same faulty metadata. Comparing only between
+    # ranks or with the initial request would silently accept this case.
+    _decode_reports(tmp_path)
+    for path in tmp_path.glob("run-*/rank-*.json"):
+        report = json.loads(path.read_text())
+        row = next(r for r in report["rows"] if r["name"] == field)
+        row.update(update)
+        if "baseline_digest" in row:
+            row["baseline_digest"] = row["digest"]
+        path.write_text(json.dumps(report))
+    with pytest.raises(ValueError, match=reason):
         verify.audit(tmp_path, 40, True, True)
 
 

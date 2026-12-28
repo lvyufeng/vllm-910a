@@ -99,14 +99,44 @@ def _check_decode(report, rows, gates, variants):
             raise ValueError(f"Unexpected first decode layout at {name}")
         return row["digest"]
 
+    def handoff(layer, field, shape, dtype):
+        # Each report is for one rank. GDN is sharded; compare only that
+        # rank's writes and reads, never the values from different ranks.
+        name = f"layer.{layer}.{field}"
+        if f"0.{name}_in" in rows:
+            raise ValueError(f"Unexpected initial history at {name}")
+        saved = check(f"0.{name}_out", shape, dtype)
+        current = check(f"1.{name}_in", shape, dtype)
+        check(f"1.{name}_out", shape, dtype)
+        if current != saved:
+            raise ValueError(f"Discontinuous state at {name}")
+
+    handoff(1, "ple.state", [9, 8192], "float16")
+    for layer in range(40):
+        if layer % 4 != 3:
+            handoff(layer, "gdn.conv", [3, 1024], "float16")
+            handoff(layer, "gdn.state", [4, 128, 128], "float32")
+
     first = report["decode"]["tokens"][0]
     for i, ids in enumerate(([760, 6511, 314, 9338, 369], [first])):
         n = len(ids)
         positions = list(range(5 * i, 5 * i + n)) * 3
+        check(f"{i}.input_ids", [n], "int32")
+        check(f"{i}.positions", [3, n], "int64")
         for name, fmt, values in (("input_ids", "i", ids), ("positions", "q", positions)):
             raw = struct.pack("<" + fmt * len(values), *values)
             if rows[f"{i}.{name}"]["digest"] != hashlib.blake2b(raw, digest_size=16).hexdigest():
                 raise ValueError(f"Unexpected first decode {name}")
+        for name, width in (
+            ("input", 8192),
+            ("embedding", 2048),
+            ("kv_input", 2048),
+            ("kv", 10240),
+            ("gate", 8192),
+            ("conv_input", 8192),
+            ("output", 8192),
+        ):
+            check(f"{i}.layer.1.ple.{name}", [n, width], "float16")
         check(f"{i}.head.input", [1, 2048], "float16")
         if not report["rank"]:
             check(f"{i}.head.logits", [1, 248320], "float16")
@@ -118,18 +148,10 @@ def _check_decode(report, rows, gates, variants):
             x = check(tag + "gate.input", [n, 2048], "float16")
             raw = check(tag + "gate.raw", [n, 256], "float16")
             check(tag + "router.logits", [n, 256], "float32")
+            check(tag + "experts.ids", [n, 8], "int32")
             check(tag + "experts.weights", [n, 8], "float32")
             check(tag + "experts.cast", [n, 8], "float16")
             variants[(tag, source, x)].add(raw)
-            if i == 1 and layer % 4 != 3:
-                for field in ("conv", "state"):
-                    saved = rows[f"0.layer.{layer}.gdn.{field}_out"]
-                    current = rows[tag + f"gdn.{field}_in"]
-                    updated = rows[tag + f"gdn.{field}_out"]
-                    if current["digest"] != saved["digest"] or any(
-                        saved[key] != current[key] or saved[key] != updated[key] for key in ("shape", "dtype")
-                    ):
-                        raise ValueError(f"Discontinuous GDN {field} at {tag}")
 
 
 def audit(root, layers=4, ba=False, first_decode=False):
@@ -201,7 +223,7 @@ def main():
     parser.add_argument("root", type=Path, help="One trusted --trace-prefill directory")
     parser.add_argument("--cube-layers", type=int, choices=(4, 40), default=4)
     parser.add_argument("--cube-ba", action="store_true")
-    parser.add_argument("--first-decode", action="store_true", help="Require both predictions and live GDN handoff")
+    parser.add_argument("--first-decode", action="store_true", help="Require both predictions and GDN/PLE handoffs")
     args = parser.parse_args()
     try:
         report = audit(args.root, args.cube_layers, args.cube_ba, args.first_decode)
