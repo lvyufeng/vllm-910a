@@ -114,7 +114,7 @@ def _conv_output(layer, module, history, qkv, tokens):
     return window, F.silu(activations).to(qkv.dtype)
 
 
-def _prepare_qkv(layer, y, b, a, heads, key_heads, dk, dv):
+def _prepare_vectors(y, heads, key_heads, dk, dv):
     tokens = len(y)
     ratio = heads // key_heads
     q, k, v = y.split([key_heads * dk, key_heads * dk, heads * dv], dim=-1)
@@ -127,9 +127,17 @@ def _prepare_qkv(layer, y, b, a, heads, key_heads, dk, dv):
     q = normalized(q) * (dk**-0.5)
     k = normalized(k)
     v = v.reshape(tokens, heads, dv).float()
+    return q, k, v
+
+
+def _prepare_gates(layer, b, a):
     decay = torch.exp(-layer.A_log.float().exp() * F.softplus(a.float() + layer.dt_bias.float()))
     beta = torch.sigmoid(b.float())
-    return q, k, v, decay, beta
+    return decay, beta
+
+
+def _prepare_qkv(layer, y, b, a, heads, key_heads, dk, dv):
+    return (*_prepare_vectors(y, heads, key_heads, dk, dv), *_prepare_gates(layer, b, a))
 
 
 def _ssm_run(state, q, k, v, decay, beta, store_prefix=None):
@@ -157,6 +165,10 @@ def _ssm_eager(state, q, k, v, decay, beta, store_prefix=None):
 
 def _recurrent(layer, conv, state, qkv, b, a, initial, *, conv_offset=0, spec_conv=False, store=None, slots=None):
     """Run one request; non-spec uses a narrow conv view, spec a wide window."""
+    if not initial and not spec_conv and 2 <= len(qkv) <= 16:
+        prompt = getattr(layer, "_ri_prompt_910a", None)
+        if prompt is not None and store is None and not conv_offset:
+            return prompt(conv, state, qkv, b, a)
     pages = getattr(layer, "_ri_pages_910a", None)
     if pages is not None and initial and slots is not None and (len(qkv) == 1 or (spec_conv and len(qkv) == 2)):
         # This path owns both writes. Pass validated physical slots, not the

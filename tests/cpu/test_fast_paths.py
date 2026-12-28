@@ -141,3 +141,31 @@ def test_require_evidence_from_every_rank_and_every_graph(path):
     for name, value in corruptions.items():
         with pytest.raises(RuntimeError, match="coverage|Unchecked"):
             check(**{name: value})
+
+
+def test_observe_both_paths_but_never_replace_or_qualify():
+    flags = ("--check-prefill-shapes", "--observe-segment")
+    config = fast.configuration(options(*flags))
+    assert config == {"prefill_shapes": True, "segment_drift": True}
+    for flag in ("--check-fast", "--ri-projection", "--ri-gdn"):
+        with pytest.raises(ValueError, match="Read-only"):
+            fast.configuration(options(*flags, flag))
+    with pytest.raises(ValueError, match="read-only"):
+        fast.FastWorker().install_fast_910a(config, True)
+    kinds = {"gdn_qkvz": 30, "gdn_ba": 30, "qsa_qkv": 10}
+    stats = dict(
+        calls=70,
+        verify_calls=70,
+        sites=70,
+        registered=70,
+        kinds=kinds,
+        max_rows=16,
+        shapes={"5": 70},
+        padded_rows=1120,
+        rows=350,
+        drift={k: dict(samples=v, original=0, padded=1, cross=2, max_abs=0.125) for k, v in kinds.items()},
+    )
+    assert fast._valid_observation("prefill_shapes", stats, stats, 0)
+    for broken in (dict(registered=69), dict(sites=60), dict(shapes={"4": 70}), dict(drift={})):
+        data = dict(stats, **broken)
+        assert not fast._valid_observation("prefill_shapes", data, data, 0)

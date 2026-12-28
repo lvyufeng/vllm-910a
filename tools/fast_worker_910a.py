@@ -2,6 +2,7 @@
 """Opt-in, isolated 910A acceleration. No hooks are installed during import."""
 
 import importlib
+import math
 import os
 from contextlib import ExitStack, contextmanager
 from functools import partial
@@ -20,6 +21,18 @@ def add_options(parser):
         group.add_argument(f"--fused-{key}", metavar="DSO", help=f"Trusted local {key.upper()} library")
     group.add_argument("--ri-gdn", action="store_true", help="Replay live GDN spans on private model-RI workspaces")
     group.add_argument("--ri-pages", metavar="DSO", help="Read and update physical GDN pages inside model-RI")
+    group.add_argument(
+        "--ri-prompt", action="store_true", help="Run fresh GDN prompts in a 16-row recurrence graph"
+    )
+    group.add_argument(
+        "--check-segment", action="store_true", help="Check target blocks 4 and 5 on a read-only private graph"
+    )
+    group.add_argument(
+        "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
+    )
+    group.add_argument(
+        "--check-prefill-shapes", action="store_true", help="Measure original and padded prompt projection drift"
+    )
     group.add_argument(
         "--ri-int8",
         nargs=2,
@@ -59,6 +72,10 @@ def configuration(args):
         or args.ri_projection
         or args.tbe_fa is not None
         or args.ri_int8 is not None
+        or args.check_segment
+        or args.observe_segment
+        or args.check_prefill_shapes
+        or args.ri_prompt
     ):
         if args.check_fast:
             raise ValueError("--check-fast needs an acceleration option")
@@ -83,6 +100,17 @@ def configuration(args):
         options[k] = str(p.resolve())
     if args.ri_gdn:
         options["ri_gdn"] = True
+    if args.ri_prompt:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            args.mtp
+            or args.tp_size not in (4, 8)
+            or "gdn" in options
+            or args.max_num_batched_tokens > 16
+            or not all(2 <= len(p) <= args.max_num_batched_tokens for p in prompts)
+        ):
+            raise ValueError("--ri-prompt requires 2..16 unchunked AR rows, TP4/8, and no fused GDN")
+        options["ri_prompt"] = True
     if args.ri_int8 is not None:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         if (
@@ -105,6 +133,24 @@ def configuration(args):
         if not args.tbe_fa or not Path(args.tbe_fa).is_dir():
             raise ValueError("--tbe-fa requires a trusted local build directory")
         options["tbe_fa"] = str(Path(args.tbe_fa).resolve())
+    if args.check_segment:
+        if options or not args.check_fast or args.tp_size not in (4, 8):
+            raise ValueError("Use --check-segment alone with --check-fast and TP4/TP8")
+        options["segment"] = True
+    if args.observe_segment or args.check_prefill_shapes:
+        if options or args.check_fast or args.tp_size not in (4, 8):
+            raise ValueError("Read-only drift observations cannot qualify or replace computation")
+        if args.check_prefill_shapes:
+            prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+            if (
+                args.mtp
+                or args.max_num_batched_tokens > 16
+                or not all(2 <= len(p) <= args.max_num_batched_tokens for p in prompts)
+            ):
+                raise ValueError("Observe prefill projections with 2..16 unchunked AR rows")
+            options["prefill_shapes"] = True
+        if args.observe_segment:
+            options["segment_drift"] = True
     return options
 
 
@@ -135,6 +181,49 @@ def session(engine, options, tp, verify):
             primary.add_note(f"910A accelerator release RPC also failed: {error}")
 
 
+def _valid_observation(name, stats, baseline, last):
+    # Rank-local differences are the measurement, not an equality verdict.
+    def summary(report):
+        return {key: value for key, value in report.items() if key != "drift"}
+
+    if summary(stats) != summary(baseline):
+        return False
+    drift, calls = stats.get("drift", {}), stats["calls"]
+    if not drift or not all(math.isfinite(d["max_abs"]) and d["max_abs"] >= 0 for d in drift.values()):
+        return False
+    if name == "segment_drift":
+        return (
+            set(drift) == {"live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri"}
+            and stats["verify_calls"] == 0
+            and 1 <= stats["graphs"] <= min(calls, 2)
+            and calls <= stats["rows"] <= 2 * calls
+            and 0 <= stats["second_column"] <= calls
+            and 0 <= stats["remaps"] < calls
+            and all(
+                0 <= d["changed"] <= calls and all(0 < n <= d["changed"] for n in d["components"].values())
+                for d in drift.values()
+            )
+        )
+    kinds = {"gdn_qkvz": 30, "gdn_ba": 30, "qsa_qkv": 10}
+    return (
+        calls - last == 70
+        and stats["verify_calls"] == calls
+        and stats["sites"] == stats["registered"] == 70
+        and stats["kinds"] == kinds
+        and drift.keys() == kinds.keys()
+        and stats["max_rows"] == 16
+        and stats["padded_rows"] == 16 * calls
+        and sum(stats["shapes"].values()) == calls
+        and all(2 <= int(k) <= 16 and v > 0 and not v % 70 for k, v in stats["shapes"].items())
+        and sum(int(k) * v for k, v in stats["shapes"].items()) == stats["rows"]
+        and all(
+            d["samples"] == kinds[kind] * (calls // 70)
+            and all(0 <= d[k] <= d["samples"] for k in ("original", "padded", "cross"))
+            for kind, d in drift.items()
+        )
+    )
+
+
 def validate_reports(replies, tp, options, verify, previous=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -156,8 +245,40 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
+            if name in ("prefill_shapes", "segment_drift") and (
+                verify or not _valid_observation(name, stats, reports[0][name], last)
+            ):
+                raise RuntimeError(f"Incomplete {name} observation on rank {rank}: {stats}")
             if name == "ri_experts" and (stats["layers"] < 40 or stats["first_checks"] != stats["graphs"]):
                 raise RuntimeError(f"Incomplete expert graph coverage on rank {rank}: {stats}")
+            if name == "ri_prompt":
+                shapes = stats["shapes"]
+                if (
+                    calls - last != 30
+                    or stats["sites"] != 30
+                    or stats["graphs"] != 1
+                    or stats["padded_rows"] != calls * 16
+                    or not isinstance(shapes, dict)
+                    or any(
+                        key not in {str(i) for i in range(2, 17)} or type(v) is not int or v <= 0 or v % 30
+                        for key, v in shapes.items()
+                    )
+                    or sum(shapes.values()) != calls
+                    or sum(int(k) * v for k, v in shapes.items()) != stats["rows"]
+                    or stats["verify_calls"] != (calls if verify else len(shapes))
+                    or stats != reports[0][name]
+                ):
+                    raise RuntimeError(f"Incomplete GDN prompt coverage on rank {rank}: {stats}")
+            if name == "segment" and (
+                not verify
+                or not 1 <= stats["graphs"] <= min(calls, 2)
+                or not calls <= stats["rows"] <= 2 * calls
+                or not 0 <= stats["second_column"] <= calls
+                or not 0 <= stats["remaps"] < calls
+                or stats["prefills"] <= (previous[rank][name]["prefills"] if previous else 0)
+                or stats != reports[0][name]
+            ):
+                raise RuntimeError(f"Incomplete two-block segment coverage on rank {rank}: {stats}")
             if name == "ri_int8":
                 prior_head = previous[rank][name]["head_calls"] if previous else 0
                 if (
@@ -244,6 +365,13 @@ class FastWorker:
         groups = ({"ri_gdn", "gdn", "ri_pages"}, {"ri_qsa", "tbe_fa"}, {"ri_experts", "moe", "ri_int8"})
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        if "segment" in options and (len(options) != 1 or not verify):
+            raise ValueError("The segment check must run alone with verification enabled")
+        observe = {"segment_drift", "prefill_shapes"}
+        if observe & options.keys() and (verify or not options.keys() <= observe):
+            raise ValueError("Use read-only drift observations without accelerator hooks")
+        if {"ri_prompt", "gdn"} <= options.keys():
+            raise ValueError("The prompt graph conflicts with fused GDN")
         import torch_npu
 
         if os.environ.get("TASK_QUEUE_ENABLE") != "0" or torch_npu.npu.get_soc_version() != 102:
@@ -253,6 +381,18 @@ class FastWorker:
             for name, path in options.items():
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
+                elif name in ("segment", "segment_drift"):
+                    from ri_segment_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, observe=name == "segment_drift")
+                elif name == "prefill_shapes":
+                    from ri_prefill_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner)
+                elif name == "ri_prompt":
+                    from ri_prompt_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, verify)
                 elif name == "ri_pages":
                     from ri_pages_910a import attach
 
