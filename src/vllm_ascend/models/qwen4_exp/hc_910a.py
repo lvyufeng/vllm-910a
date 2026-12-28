@@ -4,6 +4,15 @@ import torch
 import torch.nn.functional as F
 
 
+_hook = None
+
+
+def _set_hook(hook):
+    """Install or clear the optional fused HC hook (see fused_hc_910a)."""
+    global _hook
+    _hook = hook
+
+
 def _mean_square(xf):
     """FP32 mean square for the 2048-wide Qwen4 streams on 910A."""
     squares = xf.square()
@@ -21,7 +30,7 @@ def _mean_square(xf):
     return total.view(*xf.shape[:-1], 1) * (1.0 / 2048)
 
 
-def grouped_gemma_rmsnorm(x, weight, eps, num_groups):
+def _grouped_gemma_rmsnorm(x, weight, eps, num_groups):
     n, dim = x.shape
     assert dim % num_groups == 0
     group_dim = dim // num_groups
@@ -36,11 +45,20 @@ def grouped_gemma_rmsnorm(x, weight, eps, num_groups):
     return y.view(n, dim).to(x.dtype)
 
 
+def grouped_gemma_rmsnorm(x, weight, eps, num_groups):
+    hook = _hook
+    if hook is not None:
+        out = hook.grouped_gemma_rmsnorm(x, weight, eps, num_groups)
+        if out is not None:
+            return out
+    return _grouped_gemma_rmsnorm(x, weight, eps, num_groups)
+
+
 def hc_silu(x, hc_count):
     return F.silu(x.float() / hc_count).to(x.dtype)
 
 
-def hc_gate_mix(x, gate, hc_count):
+def _hc_gate_mix(x, gate, hc_count):
     n, dim = x.shape
     hc_dim = dim // hc_count
     xf = x.float().view(n, hc_count, hc_dim)
@@ -49,14 +67,41 @@ def hc_gate_mix(x, gate, hc_count):
     return out.to(x.dtype)
 
 
-def hc_combine(residual, block_output, injection_logits, hc_count):
+def hc_gate_mix(x, gate, hc_count):
+    hook = _hook
+    if hook is not None:
+        out = hook.hc_gate_mix(x, gate, hc_count)
+        if out is not None:
+            return out
+    return _hc_gate_mix(x, gate, hc_count)
+
+
+def _hc_combine(residual, block_output, injection_logits, hc_count):
     n, dim = residual.shape
     inj = 2.0 * torch.sigmoid(injection_logits.float() / hc_count)
     out = residual.float() + (block_output.float().unsqueeze(1) * inj.unsqueeze(2)).reshape(n, dim)
     return out.to(residual.dtype)
 
 
-def hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps, hc_count):
+def hc_combine(residual, block_output, injection_logits, hc_count):
+    hook = _hook
+    if hook is not None:
+        out = hook.hc_combine(residual, block_output, injection_logits, hc_count)
+        if out is not None:
+            return out
+    return _hc_combine(residual, block_output, injection_logits, hc_count)
+
+
+def _hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps, hc_count):
     # Keep the original cast to residual.dtype before normalization.
-    out = hc_combine(residual, block_output, injection_logits, hc_count)
-    return out, grouped_gemma_rmsnorm(out, norm_weight, eps, hc_count)
+    out = _hc_combine(residual, block_output, injection_logits, hc_count)
+    return out, _grouped_gemma_rmsnorm(out, norm_weight, eps, hc_count)
+
+
+def hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps, hc_count):
+    hook = _hook
+    if hook is not None:
+        out = hook.hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps, hc_count)
+        if out is not None:
+            return out
+    return _hc_combine_norm(residual, block_output, injection_logits, norm_weight, eps, hc_count)

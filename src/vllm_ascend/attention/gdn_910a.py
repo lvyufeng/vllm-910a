@@ -9,6 +9,10 @@ the two-slot SSM rollback and wide conv window used by vLLM's GDN metadata.
 import torch
 import torch.nn.functional as F
 
+# Optional callback installed by fused_gdn_910a.install(); None keeps this
+# module fully standalone and never imports the native loader.
+_fused_ssm = None
+
 
 def _segments(md, num_slots, num_tokens=None, seen=None):
     """Map decode-first non-spec batches to token/state segments."""
@@ -130,6 +134,15 @@ def _prepare_qkv(layer, y, b, a, heads, key_heads, dk, dv):
 
 def _ssm_run(state, q, k, v, decay, beta, store_prefix=None):
     """Run the delta-rule recurrence; optionally store every intermediate state."""
+    if _fused_ssm is not None:
+        output = _fused_ssm(state, q, k, v, decay, beta, store_prefix)
+        if output is not None:
+            return output
+    return _ssm_eager(state, q, k, v, decay, beta, store_prefix)
+
+
+def _ssm_eager(state, q, k, v, decay, beta, store_prefix=None):
+    """Reference recurrence, also used for an isolated same-input check."""
     outputs = []
     for i in range(len(v)):
         state.mul_(decay[i, :, None, None])
@@ -144,6 +157,9 @@ def _ssm_run(state, q, k, v, decay, beta, store_prefix=None):
 
 def _recurrent(layer, conv, state, qkv, b, a, initial, *, conv_offset=0, spec_conv=False, store=None):
     """Run one request; non-spec uses a narrow conv view, spec a wide window."""
+    ri = getattr(layer, "_ri_recurrent_910a", None)
+    if ri is not None and initial and (len(qkv) == 1 or (spec_conv and len(qkv) == 2)):
+        return ri(conv, state, qkv, b, a, conv_offset=conv_offset, spec_conv=spec_conv, store=store)
     tokens = len(qkv)
     heads, dv, dk = state.shape
     key_heads = layer.num_k_heads // layer.tp_size

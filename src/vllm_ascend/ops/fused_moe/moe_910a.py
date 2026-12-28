@@ -11,12 +11,19 @@ It only handles the unquantized, non-expert-parallel, TP-sharded case.
 import torch
 import torch.nn.functional as F
 
+_fused_executor = None
+
+
+def set_fused_executor(executor):
+    """Optionally install an opt-in routed-expert executor (e.g. fused_fp16_910a)."""
+    global _fused_executor
+    _fused_executor = executor
+
 
 def apply_unquantized_moe_910a(
     layer, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
 ) -> torch.Tensor:
     w13 = layer.w13_weight
-    w2 = layer.w2_weight
     config = layer.moe_config
     if (
         config.num_experts != w13.shape[0]
@@ -28,6 +35,19 @@ def apply_unquantized_moe_910a(
         raise NotImplementedError(
             "910A eager MoE supports TP-only, bias-free, unquantized experts without LoRA/EPLB"
         )
+    executor = _fused_executor
+    if executor is not None:
+        result = executor(layer, x, topk_weights, topk_ids)
+        if result is not None:
+            return result
+    return _apply_unquantized_moe_fp16(layer, x, topk_weights, topk_ids)
+
+
+def _apply_unquantized_moe_fp16(
+    layer, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor
+) -> torch.Tensor:
+    w13 = layer.w13_weight
+    w2 = layer.w2_weight
     T, H = x.shape
     top_k = topk_ids.shape[1]
     ids = topk_ids.to(torch.long)

@@ -10,6 +10,10 @@ from copy import copy
 import torch
 
 
+# Only an explicitly configured offline worker can supply this implementation.
+_dense_attention = None
+
+
 def fixed_sum_256(terms):
     """Pair the halves at each stage without a cross-core FP32 reduction."""
     if terms.dtype != torch.float32 or terms.shape[-1] != 256:
@@ -170,7 +174,16 @@ def attend(
         and query.shape[1:] == (2, 256)
         and key.shape[2:] == (1, 256)
     )
+    if dense and _dense_attention is not None:
+        result = _dense_attention(query, key, value, table, reqs, positions, lens, scale, out, n, use_tree)
+        if result is not None:
+            return result
     ids = None if dense else selected[:n].cpu().long()
+    return _attend_eager(query, key, value, table, reqs, positions, lens, scale, out, n, use_tree, ids)
+
+
+def _attend_eager(query, key, value, table, reqs, positions, lens, scale, out, n, use_tree, ids=None):
+    dense = ids is None
     out.zero_()
     for i in range(n):
         req, pos = reqs[i], positions[i]

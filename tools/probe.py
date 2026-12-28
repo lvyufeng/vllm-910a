@@ -6,6 +6,7 @@ import json
 import math
 import os
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -219,7 +220,18 @@ def check_gdn_replays(replies, plans, ranks):
 
 
 def main():
+    with ExitStack() as cleanup:
+        _main(cleanup)
+
+
+def _main(cleanup):
+    if __package__:
+        from . import fast_worker_910a as fast
+    else:
+        import fast_worker_910a as fast
+
     parser = argparse.ArgumentParser(description=__doc__)
+    fast.add_options(parser)
     parser.add_argument("--model", type=Path, required=True, help="Trusted Qwen4Exp text checkpoint directory")
     parser.add_argument("--tp-size", type=int, choices=(4, 8), default=8)
     parser.add_argument("--real", action="store_true", help="Load checkpoint weights instead of dummy weights")
@@ -497,6 +509,12 @@ def main():
             or args.trace.with_suffix(".profile.txt").exists()
         ):
             parser.error("provide a new .safetensors filename for the trace")
+    try:
+        fast_options = fast.configuration(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if fast_options:
+        extension = "fast_worker_910a.FastWorker"
     from check_environment import check
 
     check()
@@ -559,6 +577,9 @@ def main():
             raise RuntimeError(f"Incomplete INT8 head installation: {widths}")
         print("INT8_HEAD_READY", widths, flush=True)
         previous = dict.fromkeys(widths, 0)
+    if fast_options:
+        cleanup.enter_context(fast.session(engine, fast_options, args.tp_size, args.check_fast))
+        previous_fast = None
     params = vllm.SamplingParams(max_tokens=args.max_tokens, temperature=0, ignore_eos=True, logprobs=args.logprobs)
     gdn_plans = []
     for iteration, prompt in enumerate(request_sequence(args.prompt_ids, args.repeat, args.interleave_ids)):
@@ -652,6 +673,10 @@ def main():
                 raise RuntimeError(f"INT8 projection not observed on all ranks: {previous} -> {counts}")
             print("INT8_HEAD_ROWS", counts, flush=True)
             previous = counts
+        if fast_options:
+            replies = engine.collective_rpc("fast_stats_910a")
+            previous_fast = fast.validate_reports(replies, args.tp_size, fast_options, args.check_fast, previous_fast)
+            print("FAST_STATS", json.dumps(previous_fast, allow_nan=False), flush=True)
         if args.trace and iteration == 0:
             engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))
             print(f"TRACE_WRITTEN {args.trace}", flush=True)

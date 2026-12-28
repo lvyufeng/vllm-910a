@@ -25,6 +25,7 @@
 | 文本模型 | [模型与 MTP](../patches/vllm-ascend/0008-qwen4-model-and-mtp.patch) · [HC](../src/vllm_ascend/models/qwen4_exp/hc_910a.py) | 沿用 Qwen4Exp 的层结构和权重布局 |
 | 混合状态 | [QSA](../src/vllm_ascend/models/qwen4_exp/qsa_910a.py) · [GDN](../src/vllm_ascend/attention/gdn_910a.py) · [PLE](../src/vllm_ascend/models/qwen4_exp/ple_910a.py) | 维护注意力页和索引、递归状态、卷积历史 |
 | 专家与采样 | [MoE](../src/vllm_ascend/ops/fused_moe/moe_910a.py) · [采样](../src/vllm_ascend/worker/v2/sample/eager_910a.py) · [投机验证](../src/vllm_ascend/worker/v2/sample/spec_910a.py) | 默认 FP16；投机配置仅提供 TP8、贪心、k=1 |
+| [可选解码加速](experiments/fast036.md) | [工作进程扩展](../tools/fast_worker_910a.py) · [递推图](../tools/ri_decode_910a.py) · [掩码注意力](../tools/ri_qsa_910a.py) · [专家图](../tools/ri_experts_910a.py) | 只替换局部计算，不接管调度、页表和跨卡通信 |
 | 双端交接 | [协调器](../tools/probe_pd_pair_910a.py) · [V1 连接器](../tools/pd_connector_910a.py) · [混合页](../src/vllm_ascend/distributed/kv_transfer/pages_910a.py) | 两个 TP4 引擎按逻辑页恢复；不要求物理块号相同 |
 
 [可选本地算子](../native/)和[诊断工具](../tools/)用于隔离瓶颈。短行投影替换、INT8 与显式图回放都不是默认执行路径。验证一个局部算子不能证明整模吞吐、生成结果或跨机传输达标。
