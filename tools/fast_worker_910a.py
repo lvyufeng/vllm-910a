@@ -20,6 +20,9 @@ def add_options(parser):
         group.add_argument(f"--fused-{key}", metavar="DSO", help=f"Trusted local {key.upper()} library")
     group.add_argument("--ri-gdn", action="store_true", help="Replay live GDN spans on private model-RI workspaces")
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
+    group.add_argument(
+        "--ri-projection", action="store_true", help="Record attention output GEMM with a private HCCL sum"
+    )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
@@ -38,7 +41,7 @@ def configuration(args):
         if "moe" in options:
             raise ValueError("--ri-experts and --fused-moe are alternative expert implementations")
         options["ri_experts"] = args.ri_experts
-    if not (options or args.ri_gdn or args.ri_qsa or args.tbe_fa is not None):
+    if not (options or args.ri_gdn or args.ri_qsa or args.ri_projection or args.tbe_fa is not None):
         if args.check_fast:
             raise ValueError("--check-fast needs an acceleration option")
         return None
@@ -64,6 +67,8 @@ def configuration(args):
         options["ri_gdn"] = True
     if args.ri_qsa:
         options["ri_qsa"] = True
+    if args.ri_projection:
+        options["ri_projection"] = "mtp" if args.mtp else "ar"
     if args.tbe_fa is not None:
         if not args.tbe_fa or not Path(args.tbe_fa).is_dir():
             raise ValueError("--tbe-fa requires a trusted local build directory")
@@ -121,6 +126,15 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
             if name == "ri_experts" and (stats["layers"] < 40 or stats["first_checks"] != stats["graphs"]):
                 raise RuntimeError(f"Incomplete expert graph coverage on rank {rank}: {stats}")
+            if name == "ri_projection":
+                draft = options[name] == "mtp"
+                if (
+                    stats["sites"] != 40 + draft
+                    or bool(stats["draft_calls"]) != draft
+                    or stats["verify_calls"] < stats["graphs"]
+                    or stats != reports[0][name]
+                ):
+                    raise RuntimeError(f"Incomplete or inconsistent TP projection coverage on rank {rank}: {stats}")
             if name == "ri_gdn":
                 if stats["sites"] != 30 or stats["checked"] < (calls if verify else len(stats["shapes"])):
                     raise RuntimeError(f"Incomplete GDN graph coverage on rank {rank}: {stats}")
@@ -179,6 +193,10 @@ class FastWorker:
             for name, path in options.items():
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
+                elif name == "ri_projection":
+                    from ri_projection_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, verify)
                 elif name in ("ri_qsa", "tbe_fa"):
                     ops[name] = _attach_qsa(stack, self.model_runner.get_model(), verify, options.get("tbe_fa"))
                 else:
