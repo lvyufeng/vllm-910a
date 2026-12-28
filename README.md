@@ -82,7 +82,9 @@ done
 
 比较发现 top-1 不同会在写出报告后以非零状态退出。逐步记录只校验输入、采样决策、历史长度和递归状态的恢复计数。要逐字节核对第 0 层的有效卷积窗口和递归状态，使用[首层 GDN 副本回放探针](docs/graph.md#真实请求的首层-gdn-缓存副本对照)。两者都不能证明所有缓存内容一致。
 
-要排查第一个预测前的分数波动，使用[逐层预填充对照](docs/drift.md)。这是 `tools/probe.py` 的独立选项 `--trace-prefill`，与上述两种记录模式互斥。`--check-short-cube` 只在生成后做[冻结输入对照](docs/short-projection.md)，不会回填。`--cube-prefill` 则会[临时替换前四层的投影](docs/short-projection.md#临时改变前四层的预填充)，可再加 `--check-qsa` 观察[第 3 层注意力](docs/drift.md#第-3-层注意力的首处差异)。验收整模时不要使用这些诊断开关，另跑[四组多步重复性检查](docs/validation.md#四组多步重复性检查)。
+要排查第一个预测前的分数波动，使用[逐层预填充对照](docs/drift.md)。这是 `tools/probe.py` 的独立选项 `--trace-prefill`，与上述两种记录模式互斥。`--check-short-cube` 只在生成后做[冻结输入对照](docs/short-projection.md)，不会回填。`--cube-prefill` 会[临时替换前四层的投影](docs/short-projection.md#临时改变前四层的预填充)，可再加 `--check-qsa` 观察[第 3 层注意力](docs/drift.md#第-3-层注意力的首处差异)，也可扩至[目标模型全层](docs/short-projection.md#ts-87-全层与-ba-实测)。
+
+`--cube-steps` 只与 `--trace-steps` 配合，单独做[全层投影八步对照](docs/short-projection.md#将全层对照延伸到八步生成)。验收默认路径时不要使用这些诊断开关，另跑[四组多步重复性检查](docs/validation.md#四组多步重复性检查)。
 
 ## 开发与容器
 

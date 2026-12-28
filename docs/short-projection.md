@@ -156,3 +156,32 @@ OMP_NUM_THREADS=1 ./run.sh -m verify_cube_prefill "${trial:?}" --cube-layers 40 
 | 36 | 4 | 60 | 2.2352e-8 |
 
 两组各自按块检查，这四处的 MLP 输入、专家输入、专家 ID 及顺序均一致。每个 rank 自己的专家局部输出未变，合并输出和残差也没有变化。[910A 专家实现](../runtime/ascend910a/overlay/vllm_ascend/ops/fused_moe/moe_910a.py)在加权前将权重转成激活类型。本次只采集了转换前的权重，没有直接记录转换后张量，也没有单独冻结路由投影，尚不能认定差异来自某个特定内核或一定被舍入消除。
+
+## 将全层对照延伸到八步生成
+
+`--cube-steps` 用同一套 190 处投影检查首步之后是否仍会分叉。它只作用在目标模型，**不是默认路径，也不是吞吐测试**。先按上文核验本机库和单步精度。使用与[四组默认检查](validation.md#四组多步重复性检查)相同的权重、运行时、输入和独立 CPU 参考，另建私有目录。以下是整段 AR 的示例：
+
+```bash
+set -e
+umask 077
+mkdir "${control:?new private directory}"
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 OMP_NUM_THREADS=1 \
+  ./run.sh tools/probe.py --model "${model:?}" --real --tp-size 8 --kv-cache-mib 256 \
+    --prompt-ids 760 6511 314 9338 369 --interleave-ids 96328 102357 96878 \
+    --max-tokens 8 --repeat 3 --max-num-batched-tokens 8 \
+    --trace-steps "$control/ar8" --cube-steps "${lib:?trusted local lib910a_short.so}"
+OMP_NUM_THREADS=1 ./run.sh -m verify_cube_steps "$control/ar8" \
+  --cpu-c "${cpu_c:?English reference}" --cpu-a "${cpu_a:?Chinese reference}" \
+  --output "$control/first.json"
+```
+
+其余三组分别加 `--mtp`、将预算改为 4、或同时做这两项改动，跟踪目录相应改成 `mtp8`、`ar4`、`mtp4`。每组用新引擎，上一组退出并释放设备后再启动。复核时可一次传入一到四个不同组的目录；只计算现有配对。结果文件必须在跟踪目录外且不能已存在。
+
+```bash
+OMP_NUM_THREADS=1 ./run.sh -m verify_cube_steps "$control"/{ar8,mtp8,ar4,mtp4} \
+  --cpu-c "${cpu_c:?}" --cpu-a "${cpu_a:?}" --output "$control/all.json"
+```
+
+- [工作进程](../tools/qwen4_steps.py)为每个请求单独安装和撤销临时投影。按真实前向流分配缓冲区，检查每卡每个位置的行数序列、BA 补齐列、方法恢复和原权重。与单步实验不同，这里不逐层保存激活或重算 FP64。`projection_calls` 计入已执行但超出长度限制的工作步；分数比较只用实际输出的八行。
+- [专用审计](../tools/verify_cube_steps.py)检查八卡报告、跨卡复制的 HC、各卡权重摘要、输入和输出历史、可见行及 MTP 计数。诊断清单为 `cube-steps.json`，每份请求记录也标有 `cube_steps`，普通审计不接受。不要搭配 `--matrix-member`、`--cube-prefill`、`--cube-layers`、`--cube-ba`、INT8、图回放或 PD。
+- 比较止于第一次预测不同的那一行。任一配对输出分叉或组内重复的词表分数有数值差异，写出结果后退出 1；输入或证据无效退出 2。退出 0 也不保证其他引擎的分数逐位相同或所有缓存正确。
