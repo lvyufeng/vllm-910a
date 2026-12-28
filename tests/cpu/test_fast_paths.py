@@ -72,6 +72,21 @@ def test_reject_chunked_prompts(change):
         fast.configuration(args)
 
 
+def test_ordered_arithmetic_is_an_isolated_repeatability_control():
+    flag = "--check-ordered-segment"
+    assert fast.configuration(options(flag, "--check-fast")) == {"ordered_segment": True}
+    for flags in [
+        (),
+        ("--check-fast", "--observe-segment"),
+        ("--check-fast", "--check-segment"),
+        ("--check-fast", "--ri-gdn"),
+    ]:
+        with pytest.raises(ValueError):
+            fast.configuration(options(flag, *flags))
+    with pytest.raises(ValueError, match="alone"):
+        fast.FastWorker().install_fast_910a({"ordered_segment": True}, False)
+
+
 def test_worker_invokes_only_selected_installers_and_restores_on_failure(monkeypatch):
     calls = []
     model = object()

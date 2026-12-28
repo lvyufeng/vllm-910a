@@ -31,6 +31,11 @@ def add_options(parser):
         "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
     )
     group.add_argument(
+        "--check-ordered-segment",
+        action="store_true",
+        help="Check private fixed-order products for repeatability; report upstream drift separately",
+    )
+    group.add_argument(
         "--check-prefill-shapes", action="store_true", help="Measure original and padded prompt projection drift"
     )
     group.add_argument(
@@ -73,6 +78,7 @@ def configuration(args):
         or args.tbe_fa is not None
         or args.ri_int8 is not None
         or args.check_segment
+        or args.check_ordered_segment
         or args.observe_segment
         or args.check_prefill_shapes
         or args.ri_prompt
@@ -135,6 +141,10 @@ def configuration(args):
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-segment alone with --check-fast and TP4/TP8")
         options["segment"] = True
+    if args.check_ordered_segment:
+        if options or not args.check_fast or args.tp_size not in (4, 8):
+            raise ValueError("Use --check-ordered-segment alone with --check-fast and TP4/TP8")
+        options["ordered_segment"] = True
     if args.observe_segment or args.check_prefill_shapes:
         if options or args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Read-only drift observations cannot qualify or replace computation")
@@ -189,10 +199,21 @@ def _valid_observation(name, stats, baseline, last):
     drift, calls = stats.get("drift", {}), stats["calls"]
     if not drift or not all(math.isfinite(d["max_abs"]) and d["max_abs"] >= 0 for d in drift.values()):
         return False
-    if name == "segment_drift":
+    if name in ("segment_drift", "ordered_segment"):
+        ordered = name == "ordered_segment"
         return (
             set(drift) == {"live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri"}
-            and stats["verify_calls"] == 0
+            and stats["verify_calls"] == (calls if ordered else 0)
+            and (
+                not ordered
+                or (
+                    drift["live_eager"] == drift["live_ri"]
+                    and all(
+                        drift[key] == {"changed": 0, "max_abs": 0.0, "components": {}}
+                        for key in ("eager_repeat", "eager_ri", "ri_repeat")
+                    )
+                )
+            )
             and 1 <= stats["graphs"] <= min(calls, 2)
             and calls <= stats["rows"] <= 2 * calls
             and 0 <= stats["second_column"] <= calls
@@ -269,6 +290,12 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 verify or not _valid_observation(name, stats, reports[0][name], last)
             ):
                 raise RuntimeError(f"Incomplete {name} observation on rank {rank}: {stats}")
+            if name == "ordered_segment" and (
+                not verify
+                or stats["prefills"] <= (previous[rank][name]["prefills"] if previous else 0)
+                or not _valid_observation(name, stats, reports[0][name], last)
+            ):
+                raise RuntimeError(f"Incomplete ordered segment coverage on rank {rank}: {stats}")
             if name == "ri_experts" and (stats["layers"] < 40 or stats["first_checks"] != stats["graphs"]):
                 raise RuntimeError(f"Incomplete expert graph coverage on rank {rank}: {stats}")
             if name == "ri_prompt":
@@ -380,7 +407,7 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
-        if "segment" in options and (len(options) != 1 or not verify):
+        if {"segment", "ordered_segment"} & options.keys() and (len(options) != 1 or not verify):
             raise ValueError("The segment check must run alone with verification enabled")
         observe = {"segment_drift", "prefill_shapes"}
         if observe & options.keys() and (verify or not options.keys() <= observe):
@@ -396,10 +423,12 @@ class FastWorker:
             for name, path in options.items():
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
-                elif name in ("segment", "segment_drift"):
+                elif name in ("segment", "segment_drift", "ordered_segment"):
                     from ri_segment_910a import attach
 
-                    ops[name] = attach(stack, self.model_runner, observe=name == "segment_drift")
+                    ops[name] = attach(
+                        stack, self.model_runner, observe=name == "segment_drift", ordered=name == "ordered_segment"
+                    )
                 elif name == "prefill_shapes":
                     from ri_prefill_910a import attach
 

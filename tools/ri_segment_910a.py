@@ -66,9 +66,14 @@ def _slots(gdn, layer, md, n):
 
 
 def _attention(gdn, layer, x, history, state, reduce):
-    n, heads = len(x), len(state)
     qkvz, _ = layer.in_proj_qkvz(x)
     ba, _ = layer.in_proj_ba(x)
+    core, updates = _attention_core(gdn, layer, history, state, qkvz, ba, x.dtype)
+    return reduce(F.linear(core, layer.out_proj.weight)), updates
+
+
+def _attention_core(gdn, layer, history, state, qkvz, ba, dtype):
+    n, heads = len(qkvz), len(state)
     qkv, z = qkvz.split((8192 // layer.tp_size, 4096 // layer.tp_size), dim=-1)
     b, a = layer._split_ba_for_tp(ba)
     window, y = gdn._conv_output(layer, gdn._conv_module(layer), history, qkv, n)
@@ -79,8 +84,8 @@ def _attention(gdn, layer, x, history, state, reduce):
         columns.append(s.to(dtype=state.dtype, copy=True))
 
     raw = gdn._ssm_eager(state.float().clone(), *inputs, store_prefix=save)
-    core = gdn._gated_norm(layer.norm, raw, z.reshape_as(raw)).to(x.dtype).reshape(n, -1)
-    return reduce(F.linear(core, layer.out_proj.weight)), (window[1:], *columns)
+    core = gdn._gated_norm(layer.norm, raw, z.reshape_as(raw)).to(dtype).reshape(n, -1)
+    return core, (window[1:], *columns)
 
 
 def _experts(moe, mlp, x, reduce):
@@ -195,13 +200,29 @@ def _observe(region, replay, expected):
 
 
 class SegmentCheck:
-    def __init__(self, blocks, gdn, context, metadata, reduce, execute, agree, *, record=_record, observe=False):
+    def __init__(
+        self,
+        blocks,
+        gdn,
+        context,
+        metadata,
+        reduce,
+        execute,
+        agree,
+        *,
+        record=_record,
+        observe=False,
+        ordered=False,
+    ):
+        if observe and ordered:
+            raise ValueError("Select only one segment comparison")
         self.blocks, self.gdn, self.context, self.metadata = blocks, gdn, context, metadata
         self.reduce, self.execute, self.agree, self.record = reduce, execute, agree, record
         self.stack = ExitStack()
         self.graphs = {}
         self.pending = self.last = None
         self.observe = observe
+        self.ordered = ordered
         self.drift = {}
         self.closed = False
         self.calls = self.rows = self.second_column = self.remaps = self.prefills = 0
@@ -250,8 +271,16 @@ class SegmentCheck:
         if replay is None:
             replay = self.stack.enter_context(self.record(region))
         expected = [(*triple, *step[3]) for triple, step in zip((boundary, result), steps, strict=True)]
-        if self.observe:
-            for pair, diffs in _observe(region, replay, expected).items():
+        if self.observe or self.ordered:
+            measurements = _observe(region, replay, expected)
+            if self.ordered:
+                # Equality of a separate implementation with itself. Record
+                # upstream-vs-private discrepancies independently below.
+                checks = ("eager_repeat", "eager_ri", "ri_repeat")
+                errors = self.agree({k: measurements[k] for k in checks if measurements[k]})
+                if errors:
+                    raise RuntimeError(f"Ordered segment is not repeatable, rows={n}: {errors}")
+            for pair, diffs in measurements.items():
                 stats = self.drift.setdefault(pair, dict(changed=0, components={}, max_abs=0.0))
                 if diffs:
                     stats["changed"] += 1
@@ -280,7 +309,7 @@ class SegmentCheck:
         return dict(
             calls=self.calls,
             verify_calls=0 if self.observe else self.calls,
-            **({"drift": self.drift} if self.observe else {}),
+            **({"drift": self.drift} if self.observe or self.ordered else {}),
             graphs=len(self.graphs),
             rows=self.rows,
             second_column=self.second_column,
@@ -351,7 +380,7 @@ def _validate(blocks, tp):
             raise ValueError("Expected TP-sharded shared experts")
 
 
-def attach(stack, runner, *, observe=False):
+def attach(stack, runner, *, observe=False, ordered=False):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm.forward_context import get_forward_context
     from vllm_ascend.ascend_config import get_ascend_config
@@ -397,8 +426,15 @@ def attach(stack, runner, *, observe=False):
         torch.distributed.all_gather_object(gathered, local_errors, group=tp.cpu_group)
         return {rank: err for rank, err in enumerate(gathered) if err}
 
+    execute = partial(_block, gdn, moe)
+    if ordered:
+        if __package__:
+            from .ri_order_910a import ordered_executor
+        else:
+            from ri_order_910a import ordered_executor
+        execute = ordered_executor(blocks, hc_910a, partial(_attention_core, gdn))
     op = SegmentCheck(
-        blocks, gdn, context, _host_gdn_metadata, reduce, partial(_block, gdn, moe), agree, observe=observe
+        blocks, gdn, context, _host_gdn_metadata, reduce, execute, agree, observe=observe, ordered=ordered
     )
     stack.callback(op.close)
     for block, hook in zip(blocks, (op.enter, op.leave), strict=True):

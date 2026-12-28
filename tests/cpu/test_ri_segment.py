@@ -285,3 +285,35 @@ def test_measurement_must_reject_nonfinite_or_different_precision():
     for value in (torch.tensor([float("nan")]), torch.ones(1).half()):
         with pytest.raises(RuntimeError, match="Invalid segment sample"):
             ri._measure([(torch.ones(1),)], [(value,)])
+
+
+def test_ordered_rejects_private_drift_even_when_replays_match_each_other():
+    op, ctx = _control((1, 3))
+    op.ordered = True
+    with pytest.raises(RuntimeError, match="not repeatable.*eager_ri"):
+        _run(op, ctx, 2, [(2, 3), (4, 6)], 1)
+    assert op.calls == 0 and not op.graphs
+    op.close()
+
+
+def test_ordered_measures_live_drift_without_returning_private_results():
+    op, ctx = _control()
+    op.ordered = True
+    op.prefills = 1
+
+    def changed(*args):
+        (x, y, z), writes = _execute(*args)
+        return (x, y, z + 8), writes
+
+    op.execute = changed
+    result = _run(op, ctx, 2, [(2, 3), (4, 6)], 1)
+    assert (result[2] == 3).all()
+    stats = op.stats()
+    assert stats["drift"]["live_ri"]["changed"] == 1
+    assert stats["drift"]["live_eager"] == stats["drift"]["live_ri"]
+    reports = [(i, {"ordered_segment": stats}) for i in range(4)]
+    fast.validate_reports(reports, 4, {"ordered_segment": True}, True)
+    stats["drift"]["ri_repeat"]["changed"] = 1
+    with pytest.raises(RuntimeError, match="ordered segment coverage"):
+        fast.validate_reports(reports, 4, {"ordered_segment": True}, True)
+    op.close()
