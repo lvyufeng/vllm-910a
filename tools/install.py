@@ -51,6 +51,7 @@ def copy_bundle(stage, runtime, cfg):
         "probe_banked_gdn_910a",
         "compare_qwen4_logits",
         "verify_cube_prefill",
+        "verify_cube_steps",
         "verify_step_matrix",
     ):
         shutil.copy(src / "tools" / f"{name}.py", stage / "tools")

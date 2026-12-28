@@ -175,6 +175,43 @@ def _paired_trace(rows, report, actual):
     return {**actual, "tokens": logits.argmax(-1), "logits": logits}
 
 
+def _attach_cube(stack, model, library):
+    from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
+
+    if __package__:
+        from .qwen4_drift import _install_cube
+    else:
+        from qwen4_drift import _install_cube
+
+    layers = model.model.layers
+    if len(layers) != 40 or model.model.use_hc_sequence_parallel or any(b.use_sequence_parallel for b in layers):
+        raise ValueError("Cube steps require 40 unsharded target layers")
+    return _install_cube(stack, layers, AscendUnquantizedLinearMethod, library, cube_layers=40, cube_ba=True)
+
+
+def _cube_stats(controls, records, rank):
+    """Count all target calls, including asynchronous steps after the length stop."""
+    import hashlib
+
+    if __package__:
+        from .qwen4_drift import _cube_sites
+    else:
+        from qwen4_drift import _cube_sites
+
+    if set(controls) != _cube_sites(40, True):
+        raise ValueError("Incomplete Cube target sites")
+    spans = list(controls["0.qkv"].sizes)
+    if not spans or (rank == 0 and spans != [len(event["ids"]) for event, _ in records]):
+        raise ValueError("Cube target spans disagree with the sampler")
+    weights = {name: control.verify_calls(spans) for name, control in controls.items()}
+    replicated = {k: v for k, v in weights.items() if k.endswith((".attn", ".mlp"))}
+
+    def fingerprint(items):
+        return hashlib.sha256(json.dumps(items, sort_keys=True).encode()).hexdigest()
+
+    return dict(sites=len(controls), spans=spans, weights=fingerprint(weights), hc=fingerprint(replicated))
+
+
 class StepWorker:
     """Observers last one generate(); optional INT8 overrides last the engine."""
 
@@ -266,13 +303,15 @@ class StepWorker:
         if state is not None and not state["released"]:
             self._release_ri_moe("shutdown")
 
-    def start_qwen4_steps(self, pair_head=False, verify_gdn=False):
+    def start_qwen4_steps(self, pair_head=False, verify_gdn=False, cube=None):
         if pair_head and verify_gdn:
             raise ValueError("GDN replay requires FP16-only step tracing")
-        if self.rank != 0 and not (pair_head or verify_gdn):
-            return
         if getattr(self, "_step_hooks", None) is not None:
             raise RuntimeError("Step observer already active")
+        if cube is not None and (pair_head or verify_gdn or not cube):
+            raise ValueError("Cube steps require an isolated FP16 trace")
+        if self.rank != 0 and not (pair_head or verify_gdn or cube):
+            return
         runner = self.model_runner
         original, post = runner.sample, runner.postprocess_sampled
         records = self._step_records = []
@@ -297,6 +336,7 @@ class StepWorker:
             return result
 
         with ExitStack() as stack:
+            controls = _attach_cube(stack, runner.get_model(), cube) if cube else None
             self._gdn_samples = None
             if verify_gdn:
                 if __package__:
@@ -314,6 +354,7 @@ class StepWorker:
                 else:
                     stack.callback(delattr, runner, name)
                 setattr(runner, name, fn)
+            self._step_cube = controls
             self._step_hooks = stack.pop_all()
 
     def finish_qwen4_steps(self, destination=None, prompt=None, tokens=None, metrics=None, cached=0):
@@ -324,6 +365,10 @@ class StepWorker:
         records, self._step_records = self._step_records, []
         rows, self._reference_rows = self._reference_rows, None
         samples, self._gdn_samples = self._gdn_samples, None
+        controls, self._step_cube = self._step_cube, None
+        cube = None
+        if controls is not None and destination is not None:
+            cube = self.rank, _cube_stats(controls, records, self.rank)
         if samples is not None:
             if destination is None:
                 self._gdn_requests = []
@@ -332,11 +377,13 @@ class StepWorker:
                 raise ValueError("GDN observer did not see the target layer")
             self._gdn_requests = [*getattr(self, "_gdn_requests", []), samples]
         if destination is None or self.rank != 0:
-            return
+            return cube
         from safetensors.torch import save
 
         report, tensors = checked_trace(records, prompt, tokens, metrics, cached)
         path = Path(destination)
+        if cube is not None:
+            report["cube_steps"] = cube[1]
         if rows is not None:
             reference = _paired_trace(rows, report, tensors)
             report["paired_top1_agree"] = int((reference["tokens"] == tensors["tokens"]).sum())
@@ -353,6 +400,7 @@ class StepWorker:
                 from qwen4_gdn_replay import schedule
 
             return schedule(report)
+        return cube
 
     def verify_gdn_replays(self, plans):
         if getattr(self, "_step_hooks", None) is not None:

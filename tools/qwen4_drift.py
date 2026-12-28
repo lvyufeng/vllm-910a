@@ -272,19 +272,25 @@ class _CubeControl:
         self.sizes.append(len(x))
         return y.half()
 
-    def verify(self, records, chunks):
+    def verify_calls(self, chunks):
+        """After uninstall, check coverage, padding and the original weight."""
+        source = _digest(self.source)
         if (
             self.sizes != chunks
             or "apply" in vars(self.method)
             or self.layer.quant_method is not self.method
             or self.layer.weight is not self.weight
-            or _digest(self.weight.detach().cpu().contiguous()) != _digest(self.source)
+            or _digest(self.weight.detach().cpu().contiguous()) != source
         ):
             raise ValueError(f"Incomplete Cube calls or unrestored projection at {self.key}")
         if self.branch == "ba" and (
             [len(y) for y in self.ba_padding] != chunks or any(y.cpu().count_nonzero() for y in self.ba_padding)
         ):
             raise ValueError(f"Unexpected BA padding at {self.key}")
+        return source
+
+    def verify(self, records, chunks):
+        source = self.verify_calls(chunks)
         errors = []
         w = self.source[: 260 if self.hc else len(self.source)].double()
         for i in range(len(chunks)):
@@ -314,7 +320,7 @@ class _CubeControl:
             if not torch.isfinite(delta).all() or (delta > bound).any():
                 raise AssertionError(f"Live Cube output outside numerical guard at {self.key}")
             errors.append(float(delta.max()))
-        return dict(calls=self.sizes, source=_digest(self.source), split=list(self.split), max_abs_to_fp64=errors)
+        return dict(calls=self.sizes, source=source, split=list(self.split), max_abs_to_fp64=errors)
 
 
 def _install_cube(stack, layers, method_type, library, *, cube_layers=4, cube_ba=False):

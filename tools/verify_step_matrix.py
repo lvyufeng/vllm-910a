@@ -18,7 +18,7 @@ FILES = {f"run-{i:03d}.{ext}" for i in range(1, 5) for ext in ("json", "safetens
 SOURCES = ("runtime", "config", "weight_index", "probe", "steps", "audit")
 
 
-def member_name(args):
+def workload_name(args):
     """Limit the optional recording mode to a single known, comparable workload."""
     name = ("mtp" if args.mtp else "ar") + str(args.max_num_batched_tokens)
     if (
@@ -63,6 +63,12 @@ def member_name(args):
     return name
 
 
+def member_name(args):
+    if args.cube_steps is not None:
+        raise ValueError("--matrix-member requires unmodified projections, not --cube-steps")
+    return workload_name(args)
+
+
 def _sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
@@ -79,9 +85,7 @@ def _files(path, *, sealed):
     return {key: _sha(path / key) for key in sorted(FILES)}
 
 
-def seal(args):
-    """Called by the driver only after the worker checked all histories and wrote all rows."""
-    name = member_name(args)
+def _sources(args):
     tools = Path(__file__).parent
     paths = [
         Path(os.environ["VLLM_910A_RUNTIME"]) / "runtime-910a.json",
@@ -91,8 +95,13 @@ def seal(args):
         tools / "qwen4_steps.py",
         Path(__file__),
     ]
-    sources = {key: _sha(file) for key, file in zip(SOURCES, paths, strict=True)}
-    info = dict(version=1, member=name, sources=sources, files=_files(args.trace_steps, sealed=False))
+    return {key: _sha(file) for key, file in zip(SOURCES, paths, strict=True)}
+
+
+def seal(args):
+    """Called by the driver only after the worker checked all histories and wrote all rows."""
+    name = member_name(args)
+    info = dict(version=1, member=name, sources=_sources(args), files=_files(args.trace_steps, sealed=False))
     with (args.trace_steps / "matrix.json").open("x") as f:
         json.dump(info, f, indent=2)
     print("MATRIX_MEMBER", name, flush=True)
@@ -217,7 +226,10 @@ def _member(root, name):
         f = path / f"run-{i:03d}.safetensors"
         run = _load(f, prompt)
         key = f"{name}/{i}"
-        details[key] = _check_steps(json.loads(f.with_suffix(".json").read_text()), run, *MEMBERS[name])
+        trace = json.loads(f.with_suffix(".json").read_text())
+        if "cube_steps" in trace:
+            raise ValueError("Diagnostic projections cannot be used for a clean matrix")
+        details[key] = _check_steps(trace, run, *MEMBERS[name])
         runs[key] = run
     return info["sources"], runs, details
 
@@ -235,23 +247,14 @@ def _pairs():
             yield "budget", f"{mode}8/{i}", f"{mode}4/{i}"
 
 
-def audit(root, cpu_c, cpu_a):
+def _compare(runs, comparisons):
     if __package__:
         from .compare_qwen4_logits import compare_shared_prefix
     else:
         from compare_qwen4_logits import compare_shared_prefix
 
-    runs = {"cpu/C": _load(cpu_c, C), "cpu/A": _load(cpu_a, A)}
-    details, sources = {}, None
-    for name in MEMBERS:
-        current, samples, rows = _member(root, name)
-        if sources is not None and sources != current:
-            raise ValueError(f"Different runtime, model metadata or scripts for {name}")
-        sources = current
-        runs.update(samples)
-        details.update(rows)
     pairs, summary = [], {}
-    for group, left, right in _pairs():
+    for group, left, right in comparisons:
         result = compare_shared_prefix(runs[left], runs[right])
         shared = result["shared_prefix"]
         maximum = max(row["logit_max_abs"] for row in result["steps"])
@@ -262,6 +265,20 @@ def audit(root, cpu_c, cpu_a):
         count["rows"] += shared["compared_steps"]
         count["changed_pairs"] += int(maximum > 0)
         count["max_abs"] = max(count["max_abs"], maximum)
+    return pairs, summary
+
+
+def audit(root, cpu_c, cpu_a):
+    runs = {"cpu/C": _load(cpu_c, C), "cpu/A": _load(cpu_a, A)}
+    details, sources = {}, None
+    for name in MEMBERS:
+        current, samples, rows = _member(root, name)
+        if sources is not None and sources != current:
+            raise ValueError(f"Different runtime, model metadata or scripts for {name}")
+        sources = current
+        runs.update(samples)
+        details.update(rows)
+    pairs, summary = _compare(runs, _pairs())
     return dict(
         sources=sources, cpu_c=_sha(cpu_c), cpu_a=_sha(cpu_a), requests=details, summary=summary, pairs=pairs
     )

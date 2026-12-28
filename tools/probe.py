@@ -231,6 +231,11 @@ def main():
     parser.add_argument(
         "--matrix-member", action="store_true", help="Check the fixed TP8 C,C,A,C workload and hash all step traces"
     )
+    parser.add_argument(
+        "--cube-steps",
+        type=Path,
+        help="Diagnostic only: use a trusted lib910a_short.so in 190 target projections for a TP8 C,C,A,C step trace",
+    )
     traces.add_argument("--trace-prefill", type=Path, help="Compare repeated FP16 prefill boundaries on all ranks")
     parser.add_argument(
         "--pad-qkvz", action="store_true", help="Only with --trace-prefill: pad local TP8 GDN QKVZ GEMMs to 64 rows"
@@ -321,6 +326,17 @@ def main():
             verify_step_matrix.member_name(args)
         except ValueError as exc:
             parser.error(str(exc))
+    if args.cube_steps is not None:
+        if __package__:
+            from . import verify_cube_steps
+        else:
+            import verify_cube_steps
+
+        try:
+            cube_sources = verify_cube_steps.prepare(args)
+        except (ValueError, OSError, KeyError) as exc:
+            parser.error(str(exc))
+        cube_reports = []
     ri_error = verify_ri_moe_error(args)
     if ri_error:
         parser.error(ri_error)
@@ -532,7 +548,7 @@ def main():
             before = mtp_counters(engine.get_metrics())
         if args.trace and iteration == 0:
             engine.collective_rpc("start_qwen4_trace")
-        if args.trace_steps:
+        if args.trace_steps and args.cube_steps is None:
             engine.collective_rpc("start_qwen4_steps", args=(args.pair_head, args.verify_ri_gdn))
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
         if observe_prefill:
@@ -550,6 +566,8 @@ def main():
             )
         finish_args = ()
         try:
+            if args.cube_steps is not None:
+                engine.collective_rpc("start_qwen4_steps", args=(False, False, str(args.cube_steps)))
             start = time.perf_counter()
             result = engine.generate([{"prompt_token_ids": prompt}], params, use_tqdm=False)
             elapsed = time.perf_counter() - start
@@ -573,6 +591,8 @@ def main():
         finally:
             if args.trace_steps:
                 replies = engine.collective_rpc("finish_qwen4_steps", args=finish_args)
+                if args.cube_steps is not None and finish_args:
+                    cube_reports.append(verify_cube_steps.check_replies(replies, path.with_suffix(".json")))
                 if args.verify_ri_gdn and finish_args:
                     if len(replies) != args.tp_size or not replies[0] or any(r is not None for r in replies[1:]):
                         raise RuntimeError("Expected exactly one sampler schedule from rank zero")
@@ -618,6 +638,8 @@ def main():
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
     if args.matrix_member:
         verify_step_matrix.seal(args)
+    if args.cube_steps is not None:
+        verify_cube_steps.seal(args, cube_sources, cube_reports)
     if args.check_qsa:
         replies = engine.collective_rpc("check_frozen_qsa")
         by_rank = dict(replies)
