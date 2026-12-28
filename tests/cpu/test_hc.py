@@ -71,6 +71,69 @@ def test_ple_conv_input_uses_rounded_gate_per_stream(hc, rows):
     assert torch.equal(conv, tiled.flatten(1).half())
 
 
+@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 9, 16])
+def test_ple_dot_matches_fp64_and_preserves_cancellation_layout(rows):
+    ple = load_overlay("models/qwen4_exp/ple_ops_910a.py")
+    g = torch.Generator().manual_seed(2048)
+    terms = torch.randn(rows, 4, 2048, generator=g).half().float()
+    terms[:, 0, 1024:] = -terms[:, 0, :1024]
+    actual = ple._sum_2048(terms)
+    assert actual.shape == (rows, 4) and actual.dtype == torch.float32
+    assert not actual[:, 0].count_nonzero()
+    error = (actual.double() - terms.double().sum(-1)).abs()
+    assert (error <= 1e-6 * terms.double().abs().sum(-1)).all()
+    with pytest.raises(ValueError, match="2048 FP32"):
+        ple._sum_2048(terms.half())
+    with pytest.raises(ValueError, match="2048 FP32"):
+        ple._sum_2048(terms[..., :1024])
+
+
+@pytest.mark.parametrize(
+    "rows,hc_count,width,dtype,short",
+    [(n, 4, 2048, torch.half, 1 <= n <= 16) for n in (0, 1, 2, 5, 8, 9, 16, 17, 32)]
+    + [(1, 4, 2048, torch.bfloat16, False), (1, 2, 2048, torch.half, False), (4, 4, 128, torch.half, False)],
+)
+def test_ple_gate_scope_and_rounding(monkeypatch, hc, rows, hc_count, width, dtype, short):
+    ple = load_overlay("models/qwen4_exp/ple_ops_910a.py")
+    g = torch.Generator().manual_seed(29)
+    dim = hc_count * width
+    key, value = torch.randn(rows, dim + width, generator=g).to(dtype).split([dim, width], -1)
+    hidden = torch.randn(rows, dim, generator=g).to(dtype)
+    nk, nq, nc = torch.randn(3, dim, generator=g).to(dtype)
+    calls = []
+    dot = ple._sum_2048
+
+    def checked(terms):
+        calls.append(terms.clone())
+        return dot(terms)
+
+    monkeypatch.setattr(ple, "_sum_2048", checked)
+    gated, conv = ple.ple_gate_910a(key, value, hidden, nk, nq, nc, 1e-6)
+
+    def norm(x, w, tiled):
+        x = x.float().reshape(rows, hc_count, width)
+        mean = hc._mean_square(x) if tiled else x.square().mean(-1, keepdim=True)
+        return (x * torch.rsqrt(mean + 1e-6) * (1 + w.float().view(hc_count, width))).to(dtype)
+
+    k, q = norm(key, nk, short), norm(hidden, nq, short)
+    terms = (k.float() * q.float()).to(dtype).float()
+    if short:
+        assert len(calls) == 1 and torch.equal(terms, calls[0])
+        # Independent indexing of the high and low halves, including zero rows.
+        for power in range(10, -1, -1):
+            mid = 1 << power
+            terms = terms[..., :mid] + terms[..., mid:]
+        total = terms.squeeze(-1)
+    else:
+        assert not calls
+        total = terms.sum(-1)
+    d = (total.to(dtype).float() / width**0.5).to(dtype).float()
+    scale = (d.sign() * d.abs().clamp_min(1e-6).sqrt().to(dtype)).sigmoid().to(dtype)
+    expected = (scale.float().unsqueeze(-1) * value.float().unsqueeze(1)).to(dtype)
+    assert torch.equal(expected.flatten(1), gated)
+    assert torch.equal(norm(expected, nc, True).flatten(1), conv)
+
+
 def test_hc_observer_uses_fp64_reference(hc):
     from tools.probe_hc_910a import check_mean
 

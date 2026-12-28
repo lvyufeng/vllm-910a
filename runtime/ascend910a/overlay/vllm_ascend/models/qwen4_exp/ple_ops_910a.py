@@ -54,6 +54,16 @@ def ngram_ids_910a(
     output[:T].copy_(ids.to(device=output.device, dtype=output.dtype))
 
 
+def _sum_2048(terms: torch.Tensor) -> torch.Tensor:
+    """Pair halves within each FP32 stream. No cross-stream accumulation."""
+    if terms.shape[-1] != 2048 or terms.dtype != torch.float32:
+        raise ValueError("Expected 2048 FP32 terms per PLE stream")
+    for _ in range(11):
+        left, right = terms.chunk(2, -1)
+        terms = left + right
+    return terms.squeeze(-1)
+
+
 def ple_gate_910a(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -74,10 +84,16 @@ def ple_gate_910a(
     nk = norm_key_w.reshape(HC, H).float()
     nq = norm_query_w.reshape(HC, H).float()
     ncw = norm_conv_w.reshape(HC, H).float()
-    k_n = (k * torch.rsqrt((k * k).mean(dim=-1, keepdim=True) + eps) * (1.0 + nk)).to(dtype)
-    q_n = (q * torch.rsqrt((q * q).mean(dim=-1, keepdim=True) + eps) * (1.0 + nq)).to(dtype)
+    # A 2048-term sum varied even with the rounded products held fixed on
+    # dav-c100. Keep the original materialization boundaries on both paths.
+    short = 1 <= T <= 16 and (HC, H) == (4, 2048) and dtype == torch.float16
+    k_mean = _mean_square(k) if short else (k * k).mean(dim=-1, keepdim=True)
+    q_mean = _mean_square(q) if short else (q * q).mean(dim=-1, keepdim=True)
+    k_n = (k * torch.rsqrt(k_mean + eps) * (1.0 + nk)).to(dtype)
+    q_n = (q * torch.rsqrt(q_mean + eps) * (1.0 + nq)).to(dtype)
     products = (k_n.float() * q_n.float()).to(dtype)
-    dot = products.float().sum(dim=-1).to(dtype).float()
+    total = _sum_2048(products.float()) if short else products.float().sum(dim=-1)
+    dot = total.to(dtype).float()
     d = (dot / (H**0.5)).to(dtype).float()
     sign = torch.where(d < 0, -1.0, torch.where(d > 0, 1.0, 0.0))
     magnitude = torch.sqrt(torch.clamp(d.abs(), min=1e-6)).to(dtype)
@@ -86,7 +102,6 @@ def ple_gate_910a(
     v = value.reshape(T, 1, H).float()
     gated = (g.unsqueeze(-1) * v).to(dtype)  # [T, HC, H]
     gf = gated.float()
-    # The replicated gate agreed across ranks before the convolution input
-    # diverged. Keep the FP16 rounding and change only the last RMS reduction.
+    # Convolution always consumes the normalized, already rounded gate.
     normed = gf * torch.rsqrt(_mean_square(gf) + eps) * (1.0 + ncw)
     return gated.reshape(T, HC * H), normed.to(dtype).reshape(T, HC * H)

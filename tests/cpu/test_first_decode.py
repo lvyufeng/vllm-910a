@@ -257,7 +257,7 @@ def test_ple_gate_replay_is_posthoc_and_frozen():
     assert result["inputs"] == fingerprints == {name: drift._digest(t) for name, t in values.items()}
     cases = result["results"]
     assert cases["module"]["conv_input"]["matches_live"] == 3
-    assert cases["module"]["gate"] == cases["original"]["gate"]
+    assert cases["module"]["gate"] == cases["both"]["gate"]
     assert cases["both"] == cases["frozen_tree"]
     assert cases["norm_only"] == cases["frozen_sum"]
     assert cases["dot_only"]["products"] == cases["original"]["products"]
