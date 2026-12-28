@@ -349,9 +349,11 @@ def _install_cube(stack, layers, method_type, library, *, cube_layers=4, cube_ba
 class _Recorder:
     """One live request on one TP rank; only an explicit control changes a projection."""
 
-    def __init__(self, prompt, rank, pad_method=None, *, detailed=False):
+    def __init__(self, prompt, rank, pad_method=None, *, detailed=False, first_decode=False):
         self.pad_method = pad_method
         self.detailed = detailed
+        self.first_decode = first_decode
+        self.gates = {}
         self.padded = {}
         self.tree_calls = {}
         self.cube = {}
@@ -378,9 +380,11 @@ class _Recorder:
     def _begin(self, _module, _args, kwargs):
         if self.complete:
             return
-        if sum(self.chunks) >= len(self.prompt):
+        if sum(self.chunks) >= len(self.prompt) + int(self.first_decode):
             raise ValueError("Missing projection after the final prompt row")
         self.chunks.append(kwargs["input_ids"].numel())
+        if self.first_decode and self.chunks not in ([len(self.prompt)], [len(self.prompt), 1]):
+            raise ValueError("Expected a whole prompt followed by one AR decode row")
         for key in ("input_ids", "positions", "query_start_loc", "ngram_context", "hidden_states"):
             if kwargs.get(key) is not None:
                 self._save(key, kwargs[key])
@@ -391,7 +395,7 @@ class _Recorder:
         self._save("head.input", args[1])
         if self.rank == 0:
             self._save("head.logits", scores)
-        self.complete = True
+        self.complete = not self.first_decode or len(self.chunks) == 2
 
     def _observe_ple(self, stack, ple, tag):
         # Ascend passes the logical [slot, window, channel] view here, after
@@ -551,6 +555,15 @@ class _Recorder:
         owner = _dispatch_owner(block.mlp)
         if owner is None:
             raise ValueError(f"No routed expert dispatcher in layer {i}")
+        if self.first_decode:
+            if __package__:
+                from . import qwen4_first_decode as decode
+            else:
+                import qwen4_first_decode as decode
+
+            self.gates[str(i)] = decode.attach(
+                stack, block, lambda name, t: self._save(tag + name, t), _override, _digest
+            )
         select = owner._select_experts
         apply = owner.quant_method.apply
 
@@ -562,7 +575,11 @@ class _Recorder:
             self._save(tag + "experts.input", kwargs["x"])
             self._save(tag + "experts.ids", kwargs["topk_ids"])
             self._save(tag + "experts.weights", kwargs["topk_weights"])
-            result = apply(*args, **kwargs)
+            if self.first_decode:
+                with decode.WeightCast(kwargs["topk_weights"], lambda t: self._save(tag + "experts.cast", t)):
+                    result = apply(*args, **kwargs)
+            else:
+                result = apply(*args, **kwargs)
             self._save(tag + "experts.local", result.routed_out)
             return result
 
@@ -592,8 +609,13 @@ class _Recorder:
             _override(stack, communicator, "all_reduce", all_reduce)
             return stack.pop_all()
 
-    def collect(self, layers):
-        if not self.complete or not self.chunks or sum(self.chunks) != len(self.prompt) or min(self.chunks) < 1:
+    def collect(self, layers, tokens=None):
+        history = self.prompt
+        if self.first_decode:
+            if not tokens or len(tokens) != 2 or self.chunks != [len(self.prompt), 1]:
+                raise ValueError("Expected two greedy predictions across prefill and decode")
+            history = [*self.prompt, tokens[0]]
+        if not self.complete or not self.chunks or sum(self.chunks) != len(history) or min(self.chunks) < 1:
             raise ValueError("Incomplete or padded prefill")
         if self.pad_method is not None and (not self.padded or any(v != self.chunks for v in self.padded.values())):
             raise ValueError("Incomplete padded projection coverage")
@@ -604,8 +626,12 @@ class _Recorder:
         for chunk, size in enumerate(self.chunks):
             ids = records[f"{chunk}.input_ids"]
             positions = records[f"{chunk}.positions"]
-            if ids.flatten().tolist() != self.prompt[first : first + size]:
+            if ids.flatten().tolist() != history[first : first + size]:
                 raise ValueError("Unexpected prefill token history")
+            if self.first_decode and not self.rank:
+                scores = records[f"{chunk}.head.logits"]
+                if scores.ndim != 2 or len(scores) != 1 or scores.argmax(-1).item() != tokens[chunk]:
+                    raise ValueError("Greedy token disagrees with recorded scores")
             expected = torch.arange(first, first + size, device="cpu")
             if positions.shape not in ((size,), (1, size), (3, size)) or not torch.equal(
                 positions, expected.expand_as(positions)
@@ -658,7 +684,15 @@ class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
     def start_qwen4_prefill(
-        self, prompt, pad_qkvz=False, tree=None, cube=None, qsa=False, cube_layers=4, cube_ba=False
+        self,
+        prompt,
+        pad_qkvz=False,
+        tree=None,
+        cube=None,
+        qsa=False,
+        cube_layers=4,
+        cube_ba=False,
+        first_decode=False,
     ):
         from vllm.distributed import get_tp_group
 
@@ -670,6 +704,8 @@ class PrefillWorker:
             raise ValueError("Cube requires unpadded prefill without other controls")
         if (qsa or cube_ba or cube_layers != 4) and not cube:
             raise ValueError("QSA and projection scope controls require Cube prefill")
+        if first_decode and (not cube or cube_layers != 40 or not cube_ba or qsa or len(prompt) != 5):
+            raise ValueError("First decode requires the full 190-site Cube scope and a five-token prompt")
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
@@ -678,7 +714,9 @@ class PrefillWorker:
             from vllm_ascend.ops.linear import AscendUnquantizedLinearMethod
 
             method = AscendUnquantizedLinearMethod
-        recorder = _Recorder(prompt, self.rank, method if pad_qkvz else None, detailed=True)
+        recorder = _Recorder(
+            prompt, self.rank, method if pad_qkvz else None, detailed=True, first_decode=first_decode
+        )
         with recorder.attach(model, get_tp_group().device_communicator) as hooks:
             if recorder.ple_layers != {1}:
                 raise ValueError("Expected the Qwen4-35B-A3B PLE at layer 1")
@@ -699,13 +737,26 @@ class PrefillWorker:
             self._prefill_hooks = hooks.pop_all()
         self._prefill_recorder = recorder
 
-    def finish_qwen4_prefill(self, destination=None):
+    def finish_qwen4_prefill(self, destination=None, tokens=None):
+        if getattr(self, "_prefill_hooks", None) is None:
+            if destination is not None:
+                raise RuntimeError("Missing prefill observer")
+            return
         hooks, self._prefill_hooks = self._prefill_hooks, None
         recorder, self._prefill_recorder = self._prefill_recorder, None
         hooks.close()
         if destination is None:
             return
-        current = recorder.collect(40)
+        current = recorder.collect(40, tokens)
+        if recorder.first_decode:
+            if __package__:
+                from .qwen4_first_decode import check_layer
+            else:
+                from qwen4_first_decode import check_layer
+
+            for layer in range(40):
+                check_layer(current, layer, recorder.chunks, _digest)
+            gate_sources = {key: check() for key, check in recorder.gates.items()}
         if hasattr(recorder, "qsa_check"):
             for chunk, n in enumerate(recorder.chunks):
                 recorder.qsa_check(current, n, chunk)
@@ -721,7 +772,12 @@ class PrefillWorker:
                 report["tree_calls"] = recorder.tree_calls
             if cube:
                 report["cube"] = cube
+            if recorder.first_decode:
+                report["decode"] = {"tokens": tokens, "gate_sources": gate_sources}
             json.dump(report, out, allow_nan=False)
+
+    def destroy_worker_extension(self):
+        self.finish_qwen4_prefill()
 
     def check_frozen_qsa(self):
         if getattr(self, "_prefill_hooks", None) is not None or not getattr(self, "_prefill_baseline", None):
@@ -796,7 +852,9 @@ def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     return result
 
 
-def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False, cube_layers=4, cube_ba=False):
+def summarize_ranks(
+    path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False, cube_layers=4, cube_ba=False, first_decode=False
+):
     """Require the same observation sites on every rank before ordering differences."""
     reports = [json.loads((path / f"rank-{r}.json").read_text()) for r in range(tp)]
     chunks = reports[0]["chunks"]
@@ -814,6 +872,19 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
     if not cube and (cube_ba or cube_layers != 4):
         raise ValueError("Projection scope requires Cube prefill")
     expected_cube = _cube_sites(cube_layers, cube_ba) if cube else set()
+    decode = reports[0].get("decode")
+    if first_decode:
+        if (
+            not decode
+            or chunks != [5, 1]
+            or len(expected_cube) != 190
+            or set(decode["gate_sources"]) != {str(i) for i in range(40)}
+            or len(decode["tokens"]) != 2
+            or any(type(t) is not int or not 0 <= t < 248320 for t in decode["tokens"])
+        ):
+            raise ValueError("Invalid first decode coverage")
+    elif decode is not None:
+        raise ValueError("Unexpected first decode report")
     cube_sources = {}
     first, shared, first_route = None, None, None
     first_set_change = None
@@ -836,6 +907,9 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
         ".attn.output",
         ".mlp.input",
         ".mlp.output",
+        ".gate.input",
+        ".gate.raw",
+        ".experts.cast",
         ".router.logits",
         ".experts.input",
         ".experts.ids",
@@ -845,6 +919,8 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
         ".head.input",
     )
     for rank, report in enumerate(reports):
+        if report.get("decode") != decode:
+            raise ValueError("Different gate weights or predictions across ranks")
         if report["rank"] != rank or chunks != report["chunks"]:
             raise ValueError("Inconsistent prefill ranks or chunks")
         if report.get("padded_qkvz", {}) != padded:
@@ -872,8 +948,18 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
             raise ValueError("Unexpected comparison mode")
         if rank == 0 and not rows[-1]["name"].endswith(".head.logits"):
             raise ValueError("Missing driver logits")
-        common.append(rows[:-1] if rank == 0 else rows)
-    for group in zip(*common, strict=True):
+        heads = [r["name"] for r in rows if r["name"].endswith(".head.logits")]
+        if first_decode and heads != ([] if rank else ["0.head.logits", "1.head.logits"]):
+            raise ValueError("Missing or extra first decode logits")
+        common.append(iter(rows))
+    first_decode_change = None
+    for driver in common[0]:
+        if driver["name"].endswith(".head.logits"):
+            group = [driver]
+        else:
+            group = [driver, *(next(it, None) for it in common[1:])]
+            if None in group:
+                raise ValueError("Incomplete prefill observation order across ranks")
         name = group[0]["name"]
         if any(row["name"] != name for row in group):
             raise ValueError("Inconsistent prefill observation order across ranks")
@@ -887,16 +973,25 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
             changes += 1
             if first is None:
                 first = {"ranks": differing, **group[differing[0]]}
+            if first_decode and name.startswith("1.") and first_decode_change is None:
+                first_decode_change = {"ranks": differing, **group[differing[0]]}
             if first_route is None and name.endswith(".experts.ids"):
                 first_route = name
             if first_set_change is None and any(row.get("rerouted_rows") for row in group):
                 first_set_change = name
+    if any(next(it, None) is not None for it in common[1:]):
+        raise ValueError("Extra prefill observations on non-driver ranks")
     logits = reports[0]["rows"][-1]
-    if logits.get("changed"):
-        changes += 1
-        if first is None:
-            first = {"ranks": [0], **logits}
+    extra = {}
+    if first_decode:
+        prefill = next(r for r in reports[0]["rows"] if r["name"] == "0.head.logits")
+        extra = dict(
+            tokens=decode["tokens"],
+            prefill_logits_max_abs=prefill.get("max_abs", 0),
+            first_decode=first_decode_change,
+        )
     return {
+        **extra,
         "chunks": chunks,
         "padded_qkvz_layers": len(padded),
         **({"tree": tree, "tree_sites": len(expected_tree)} if tree else {}),

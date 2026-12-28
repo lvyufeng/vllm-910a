@@ -263,6 +263,11 @@ def main():
         "--cube-ba", action="store_true", help="With --cube-prefill: include the eight-output GDN B/A shards"
     )
     parser.add_argument(
+        "--first-decode",
+        action="store_true",
+        help="With full-depth Cube prefill: also trace one actual greedy AR decode and its GDN state",
+    )
+    parser.add_argument(
         "--check-qsa",
         action="store_true",
         help="With --cube-prefill: trace layer 3 and replay frozen operands after generation",
@@ -395,6 +400,17 @@ def main():
         parser.error("--band-short-hc requires --scale-short-hc")
     if args.check_qsa and not args.cube_prefill:
         parser.error("--check-qsa requires --cube-prefill")
+    if args.first_decode and (
+        not args.cube_prefill
+        or args.cube_layers != 40
+        or not args.cube_ba
+        or args.check_qsa
+        or args.max_tokens != 2
+        or args.max_num_batched_tokens != 8
+        or args.logprobs
+        or args.prompt_ids != [760, 6511, 314, 9338, 369]
+    ):
+        parser.error("--first-decode requires --cube-prefill, all 190 sites, prompt C, two outputs and budget 8")
     if (args.cube_layers is not None or args.cube_ba) and not args.cube_prefill:
         parser.error("--cube-layers and --cube-ba require --cube-prefill")
     if args.check_short_cube is not None or args.cube_prefill is not None:
@@ -434,7 +450,7 @@ def main():
             or args.int8_moe
             or args.int8_head
             or args.repeat < 2
-            or args.max_tokens != 1
+            or args.max_tokens != 1 + int(args.first_decode)
             or max_prompt > 16
             or args.max_num_batched_tokens < 1
         ):
@@ -551,21 +567,22 @@ def main():
         if args.trace_steps and args.cube_steps is None:
             engine.collective_rpc("start_qwen4_steps", args=(args.pair_head, args.verify_ri_gdn))
         observe_prefill = args.trace_prefill and prompt == args.prompt_ids
-        if observe_prefill:
-            engine.collective_rpc(
-                "start_qwen4_prefill",
-                args=(
-                    prompt,
-                    args.pad_qkvz,
-                    args.tree_prefill,
-                    args.cube_prefill,
-                    args.check_qsa,
-                    args.cube_layers or 4,
-                    args.cube_ba,
-                ),
-            )
         finish_args = ()
         try:
+            if observe_prefill:
+                engine.collective_rpc(
+                    "start_qwen4_prefill",
+                    args=(
+                        prompt,
+                        args.pad_qkvz,
+                        args.tree_prefill,
+                        args.cube_prefill,
+                        args.check_qsa,
+                        args.cube_layers or 4,
+                        args.cube_ba,
+                        args.first_decode,
+                    ),
+                )
             if args.cube_steps is not None:
                 engine.collective_rpc("start_qwen4_steps", args=(False, False, str(args.cube_steps)))
             start = time.perf_counter()
@@ -587,7 +604,7 @@ def main():
             if observe_prefill:
                 path = args.trace_prefill / f"run-{iteration + 1:03d}"
                 path.mkdir(mode=0o700)
-                finish_args = (str(path),)
+                finish_args = (str(path), tokens) if args.first_decode else (str(path),)
         finally:
             if args.trace_steps:
                 replies = engine.collective_rpc("finish_qwen4_steps", args=finish_args)
@@ -609,6 +626,7 @@ def main():
                 cube=bool(args.cube_prefill),
                 cube_layers=args.cube_layers or 4,
                 cube_ba=args.cube_ba,
+                first_decode=args.first_decode,
             )
             print("PREFILL_DIFF", json.dumps(summary, allow_nan=False), flush=True)
         if args.trace_steps:

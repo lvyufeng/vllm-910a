@@ -5,7 +5,7 @@ import argparse
 import json
 import math
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 if __package__:
@@ -89,7 +89,50 @@ def _check_history(rows, first, chunks, rank):
         raise ValueError("Expected last-row hidden state and driver scores")
 
 
-def audit(root, layers=4, ba=False):
+def _check_decode(report, rows, gates, variants):
+    import hashlib
+    import struct
+
+    def check(name, shape, dtype):
+        row = rows[name]
+        if row["shape"] != shape or row["dtype"] != "torch." + dtype:
+            raise ValueError(f"Unexpected first decode layout at {name}")
+        return row["digest"]
+
+    first = report["decode"]["tokens"][0]
+    for i, ids in enumerate(([760, 6511, 314, 9338, 369], [first])):
+        n = len(ids)
+        positions = list(range(5 * i, 5 * i + n)) * 3
+        for name, fmt, values in (("input_ids", "i", ids), ("positions", "q", positions)):
+            raw = struct.pack("<" + fmt * len(values), *values)
+            if rows[f"{i}.{name}"]["digest"] != hashlib.blake2b(raw, digest_size=16).hexdigest():
+                raise ValueError(f"Unexpected first decode {name}")
+        check(f"{i}.head.input", [1, 2048], "float16")
+        if not report["rank"]:
+            check(f"{i}.head.logits", [1, 248320], "float16")
+        for layer in range(40):
+            tag = f"{i}.layer.{layer}."
+            source = _digest(report["decode"]["gate_sources"][str(layer)])
+            if gates.setdefault(layer, source) != source:
+                raise ValueError(f"Different gate weights at layer {layer}")
+            x = check(tag + "gate.input", [n, 2048], "float16")
+            raw = check(tag + "gate.raw", [n, 256], "float16")
+            check(tag + "router.logits", [n, 256], "float32")
+            check(tag + "experts.weights", [n, 8], "float32")
+            check(tag + "experts.cast", [n, 8], "float16")
+            variants[(tag, source, x)].add(raw)
+            if i == 1 and layer % 4 != 3:
+                for field in ("conv", "state"):
+                    saved = rows[f"0.layer.{layer}.gdn.{field}_out"]
+                    current = rows[tag + f"gdn.{field}_in"]
+                    updated = rows[tag + f"gdn.{field}_out"]
+                    if current["digest"] != saved["digest"] or any(
+                        saved[key] != current[key] or saved[key] != updated[key] for key in ("shape", "dtype")
+                    ):
+                        raise ValueError(f"Discontinuous GDN {field} at {tag}")
+
+
+def audit(root, layers=4, ba=False, first_decode=False):
     """One directory is one engine, one prompt, one chunk schedule and one control scope."""
     runs = sorted(root.iterdir())
     if not 2 <= len(runs) <= 4 or any(
@@ -98,13 +141,16 @@ def audit(root, layers=4, ba=False):
         raise ValueError("Expected 2..4 consecutive prefill directories starting at run-001")
     baseline, weights, outputs = {}, {}, {}
     counts, maximum = Counter(), {}
+    gates, variants = {}, defaultdict(set)
     summaries = []
     seen = Counter()
     for trial, folder in enumerate(runs):
         paths = [folder / f"rank-{rank}.json" for rank in range(8)]
         if set(folder.iterdir()) != set(paths) or any(p.is_symlink() or not p.is_file() for p in paths):
             raise ValueError(f"Expected exactly eight rank reports in {folder}")
-        summary = summarize_ranks(folder, 8, baseline=trial == 0, cube=True, cube_layers=layers, cube_ba=ba)
+        summary = summarize_ranks(
+            folder, 8, baseline=trial == 0, cube=True, cube_layers=layers, cube_ba=ba, first_decode=first_decode
+        )
         chunks = summary["chunks"]
         if any(type(n) is not int for n in chunks) or (trial and chunks != summaries[0]["chunks"]):
             raise ValueError("Inconsistent prefill schedule")
@@ -115,6 +161,8 @@ def audit(root, layers=4, ba=False):
             baseline.setdefault(rank, rows)
             byte_changes.update(k for k, v in rows.items() if "changed" in v)
             _check_history(rows, baseline[0], chunks, rank)
+            if first_decode:
+                _check_decode(report, rows, gates, variants)
             for key, stats in report["cube"].items():
                 source = _digest(stats["source"])
                 if weights.setdefault((rank, key), source) != source:
@@ -129,7 +177,16 @@ def audit(root, layers=4, ba=False):
                     seen[identity] += 1
                     counts[family] += 1
         summaries.append(dict(**summary, byte_changed_sites=len(byte_changes)))
+    extra = {}
+    if first_decode:
+        extra = dict(
+            gate_conditions=len(variants),
+            gate_variations=[
+                dict(site=tag, input_digest=x, outputs=len(v)) for (tag, _, x), v in variants.items() if len(v) > 1
+            ],
+        )
     return dict(
+        **extra,
         calls=sum(counts.values()),
         calls_by_family=dict(counts),
         max_abs_to_fp64=maximum,
@@ -144,9 +201,10 @@ def main():
     parser.add_argument("root", type=Path, help="One trusted --trace-prefill directory")
     parser.add_argument("--cube-layers", type=int, choices=(4, 40), default=4)
     parser.add_argument("--cube-ba", action="store_true")
+    parser.add_argument("--first-decode", action="store_true", help="Require both predictions and live GDN handoff")
     args = parser.parse_args()
     try:
-        report = audit(args.root, args.cube_layers, args.cube_ba)
+        report = audit(args.root, args.cube_layers, args.cube_ba, args.first_decode)
         print(json.dumps(report, allow_nan=False))
     except (TypeError, ValueError, KeyError, IndexError, OSError) as exc:
         parser.error(str(exc))
