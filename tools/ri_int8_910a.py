@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stream-local model-RI replay of both kernels in the INT8 vocabulary head."""
+"""Opt-in local model-RI replay for true INT8 experts and the vocabulary head."""
 
 import ctypes as ct
 import os
@@ -8,9 +8,26 @@ from contextlib import ExitStack, contextmanager
 import torch
 
 if __package__:
-    from .probe_graph_910a import _Acl, _bitwise_equal, model_ri
+    from .probe_graph_910a import _Acl, _bitwise_equal, _record_experts, _setup_experts_lib, model_ri
 else:
-    from probe_graph_910a import _Acl, _bitwise_equal, model_ri
+    from probe_graph_910a import _Acl, _bitwise_equal, _record_experts, _setup_experts_lib, model_ri
+
+
+def _need_task_queue():
+    if os.environ.get("TASK_QUEUE_ENABLE") != "0":
+        raise RuntimeError("INT8 model-RI requires TASK_QUEUE_ENABLE=0")
+
+
+def _check_stream(op, stream):
+    device = op.device
+    if op.stream is not stream:
+        raise RuntimeError("INT8 operator stream changed")
+    if torch.npu.current_device() != device.index:
+        raise RuntimeError("INT8 model-RI device changed")
+    if torch.npu.current_stream(device).npu_stream != stream.npu_stream:
+        raise RuntimeError("INT8 model-RI execution stream changed")
+    if torch.npu.is_current_stream_capturing():
+        raise RuntimeError("Cannot nest INT8 model-RI in a stream capture")
 
 
 @contextmanager
@@ -35,10 +52,13 @@ def _record_head(graph):
         if rc:
             raise RuntimeError(f"head_record failed: {rc}")
 
-    # Keep commands, pointer table, and every tensor live until RI destruction.
     graph.op.stream.synchronize()
-    with model_ri(_Acl(), record, graph.op.stream, sync_each=False) as execute:
-        yield execute
+    try:
+        with model_ri(_Acl(), record, graph.op.stream, sync_each=False) as execute:
+            graph.commands, graph.pointers = commands, pointers
+            yield execute
+    finally:
+        graph.commands = graph.pointers = None
 
 
 class _HeadGraph:
@@ -48,6 +68,7 @@ class _HeadGraph:
         self.out = torch.empty((len(x), op.vocab), device=x.device, dtype=torch.float32)
         self.tensors = self.buffers()
         self.addresses = tuple(t.data_ptr() for t in self.tensors)
+        self.commands = self.pointers = None
 
     def buffers(self):
         op = self.op
@@ -62,16 +83,17 @@ class _HeadGraph:
 class HeadReplay:
     """One graph per row count. First replay and optional later checks use eager INT8."""
 
-    def __init__(self, op, verify=False, *, record=_record_head):
-        if os.environ.get("TASK_QUEUE_ENABLE") != "0":
-            raise RuntimeError("INT8 head graph requires TASK_QUEUE_ENABLE=0")
+    MAX_ROWS = 16
+
+    def __init__(self, op, verify=False, *, record=None):
+        _need_task_queue()
         self.op = op
         self.stream = op.stream
         self.verify = verify
-        self.record = record
+        self.record = record or _record_head
         self.stack = ExitStack()
         self.graphs = {}
-        self.calls = self.rows = self.checked = 0
+        self.calls = self.rows = self.checked = self.fallbacks = 0
         self.closed = False
 
     def __call__(self, x):
@@ -83,17 +105,10 @@ class HeadReplay:
             or x.ndim != 2
             or x.dtype != torch.float16
             or x.shape[1] != op.hidden
-            or not 1 <= len(x) <= 16
+            or not 1 <= len(x) <= self.MAX_ROWS
         ):
             raise ValueError("Expected 1..16 FP16 rows on the INT8 head device")
-        if (
-            op.stream is not self.stream
-            or torch.npu.current_device() != op.device.index
-            or torch.npu.current_stream(op.device).npu_stream != self.stream.npu_stream
-        ):
-            raise RuntimeError("INT8 head replay device or execution stream changed")
-        if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("Cannot nest INT8 head replay in a stream capture")
+        _check_stream(op, self.stream)
         n = len(x)
         first = n not in self.graphs
         try:
@@ -101,7 +116,7 @@ class HeadReplay:
                 graph, replay = self.graphs[n]
                 graph.check_storage()
             if first or self.verify:
-                reference = op(x)  # also initializes row-specific native parameters
+                reference = op(x)
             if first:
                 graph = _HeadGraph(op, x)
                 replay = self.stack.enter_context(self.record(graph))
@@ -133,3 +148,332 @@ class HeadReplay:
             self.closed = True
             self.stack.close()
             self.graphs.clear()
+
+
+class _ExpertGraph:
+    def __init__(self, op, n, tensors, scratch, packed, params):
+        self.op, self.n = op, n
+        self.x, self.ids, self.weights = tensors[:3]
+        self.out = tensors[3 + len(packed) + len(scratch)]
+        self.tensors, self.scratch, self.packed, self.params = tensors, scratch, packed, params
+        self.addresses = tuple(t.data_ptr() for t in tensors)
+        self.replay = None
+
+    def buffers(self):
+        op = self.op
+        return (
+            self.x,
+            self.ids,
+            self.weights,
+            *op.packed,
+            op.xz,
+            op.sx,
+            op.act,
+            op.az,
+            op.sa,
+            self.out,
+            *op.params[self.n],
+        )
+
+    def check_storage(self):
+        try:
+            current = self.buffers()
+        except KeyError as exc:
+            raise RuntimeError("INT8 expert storage changed after graph recording") from exc
+        if len(current) != len(self.tensors) or any(
+            saved is not kept or kept.data_ptr() != address
+            for saved, kept, address in zip(self.tensors, current, self.addresses, strict=True)
+        ):
+            raise RuntimeError("INT8 expert storage changed after graph recording")
+
+
+class ExpertReplay:
+    """One local expert graph per row count. First replay and optional later checks use eager INT8."""
+
+    MAX_ROWS = 16
+
+    def __init__(self, op, verify=False, *, record=None):
+        _need_task_queue()
+        self.op = op
+        self.stream = op.stream
+        self.verify = verify
+        self.record = record or self._record
+        self.stack = ExitStack()
+        self.graphs = {}
+        self.calls = self.rows = self.checked = self.first_checked = self.fallbacks = 0
+        self.closed = False
+
+    @contextmanager
+    def _record(self, graph):
+        op = self.op
+        lib = op.lib
+        if not hasattr(lib, "moe_record"):
+            raise RuntimeError("INT8 expert library has no moe_record entry")
+        _setup_experts_lib(lib)
+        commands = ct.create_string_buffer(lib.moe_record_bytes())
+
+        def submit(stream):
+            graph.pointers = _record_experts(lib, commands, graph.n, op.width, graph.tensors, stream)
+
+        # Fence static routing IDs before a recording stream can touch them.
+        op.stream.synchronize()
+        with model_ri(_Acl(), submit, op.stream, sync_each=False) as execute:
+            yield execute
+
+    def _validate(self, x, topk_weights, topk_ids):
+        op = self.op
+        if x.ndim != 2 or x.shape[1] != 2048 or x.dtype != torch.float16 or x.device != op.device:
+            raise ValueError("Expected [T,2048] FP16 activations on the INT8 expert device")
+        if topk_ids.shape != (len(x), 8) or topk_weights.shape != (len(x), 8):
+            raise ValueError("Expected [T,8] routing IDs and weights")
+        if topk_ids.dtype not in (torch.int32, torch.int64) or topk_weights.dtype not in (
+            torch.float16,
+            torch.float32,
+        ):
+            raise ValueError("Expected integer expert IDs and FP16/FP32 routing weights")
+        if topk_weights.device != op.device or topk_ids.device != op.device:
+            raise ValueError("all expert inputs must be on the same device")
+        host_ids = topk_ids.detach().cpu()
+        if ((host_ids < 0) | (host_ids >= 256)).any():
+            raise ValueError("expert ID outside [0, 256)")
+        if not torch.isfinite(topk_weights.detach().cpu().half()).all():
+            raise ValueError("non-finite FP16 routing weights")
+        return host_ids.to(torch.int32)
+
+    def __call__(self, x, topk_weights, topk_ids):
+        op = self.op
+        if self.closed or os.environ.get("TASK_QUEUE_ENABLE") != "0":
+            raise RuntimeError("Inactive INT8 expert replay or invalid task queue")
+        _check_stream(op, self.stream)
+        ids = self._validate(x, topk_weights, topk_ids).to(op.device)
+        n = len(x)
+        if not 1 <= n <= self.MAX_ROWS:
+            raise ValueError(f"INT8 expert replay supports 1..{self.MAX_ROWS} rows")
+        first = n not in self.graphs
+        try:
+            if not first:
+                graph = self.graphs[n]
+                graph.check_storage()
+            if first or self.verify:
+                reference = op(x, topk_weights, topk_ids)
+            if first:
+                x_static = x.contiguous().clone()
+                ids_static = torch.zeros((n, 8), device=op.device, dtype=torch.int32)
+                weights_static = torch.zeros((n, 8), device=op.device, dtype=torch.float16)
+                out = torch.empty_like(x_static)
+                packed = tuple(op.packed)
+                scratch = (op.xz, op.sx, op.act, op.az, op.sa)
+                params = tuple(op.params[n])
+                tensors = (x_static, ids_static, weights_static, *packed, *scratch, out, *params)
+                graph = _ExpertGraph(op, n, tensors, scratch, packed, params)
+                graph.replay = self.stack.enter_context(self.record(graph))
+            graph.x.copy_(x)
+            graph.ids.copy_(ids)
+            graph.weights.copy_(topk_weights.to(torch.float16))
+            for tensor in graph.scratch:
+                tensor.zero_()
+            graph.out.fill_(-1024)
+            graph.replay()
+            if first or self.verify:
+                expected = reference.cpu()
+                if not torch.isfinite(expected).all() or not _bitwise_equal(graph.out, expected):
+                    raise RuntimeError(f"INT8 expert graph rows={n} differs bitwise from eager INT8")
+                self.checked += 1
+                if first:
+                    self.first_checked += 1
+            if first:
+                self.graphs[n] = graph
+            self.calls += 1
+            self.rows += n
+            return graph.out.clone()
+        except BaseException:
+            self.close()
+            raise
+
+    def stats(self):
+        return dict(
+            calls=self.calls,
+            rows=self.rows,
+            verify_calls=self.checked,
+            graphs=len(self.graphs),
+            first_checks=self.first_checked,
+            fallbacks=self.fallbacks,
+        )
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.stack.close()
+            self.graphs.clear()
+
+
+class _RoutedCall:
+    def __init__(self, layer, graph, result_type):
+        self.layer, self.graph, self.result_type = layer, graph, result_type
+        self.calls = self.rows = 0
+        self.installed = True
+        self.original = layer.quant_method.apply
+
+    def __call__(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
+        if not self.installed:
+            raise RuntimeError("Inactive INT8 expert hook")
+        if layer is not self.layer or shared_experts is not None or shared_experts_input is not None:
+            raise RuntimeError("expected only the target layer's routed contribution")
+        if getattr(layer, "_ascend_moe_lora_context", None) is not None:
+            raise RuntimeError("INT8 routed experts cannot run with LoRA")
+        if x.ndim != 2 or not 1 <= len(x) <= self.graph.MAX_ROWS:
+            self.graph.fallbacks += 1
+            return self.original(layer, x, topk_weights, topk_ids, None, None)
+        routed = self.graph(x, topk_weights, topk_ids)
+        self.calls += 1
+        self.rows += len(x)
+        return self.result_type(routed_out=routed, expert_tokens=None)
+
+
+class _HeadProjection:
+    def __init__(self, head, op):
+        self.head, self.op = head, op
+
+    def __call__(self, head, hidden, head_dtype):
+        if head is not self.head:
+            raise RuntimeError("the target projection must not be used for another head")
+        return self.op(hidden)
+
+
+class _HeadCall:
+    def __init__(self, head, graph, fallback):
+        self.head, self.graph, self.fallback = head, graph, fallback
+        self.calls = self.rows = 0
+        self.installed = True
+
+    def __call__(self, head, hidden, head_dtype):
+        if not self.installed:
+            raise RuntimeError("Inactive INT8 head hook")
+        if head is not self.head:
+            raise RuntimeError("the target projection must not be used for another head")
+        if hidden.ndim != 2 or not 1 <= len(hidden) <= self.graph.MAX_ROWS:
+            self.graph.fallbacks += 1
+            return self.fallback(head, hidden, head_dtype)
+        result = self.graph(hidden)
+        self.calls += 1
+        self.rows += len(hidden)
+        return result
+
+
+class _LiveInt8:
+    def __init__(self, experts, graphs, hooks, head, head_replay, head_hook, processor, exit_stack):
+        self.experts, self.graphs, self.hooks = experts, graphs, hooks
+        self.head, self.head_replay, self.head_hook = head, head_replay, head_hook
+        self.processor, self._exit_stack = processor, exit_stack
+        self.closed = False
+
+    def stats(self):
+        stats = [graph.stats() for graph in self.graphs]
+        result = dict(
+            calls=sum(item["calls"] for item in stats),
+            verify_calls=sum(item["verify_calls"] for item in stats),
+            layers=sum(1 for item in stats if item["calls"]),
+            graphs=sum(item["graphs"] for item in stats),
+            first_checks=sum(item["first_checks"] for item in stats),
+            head_calls=self.head_replay.calls,
+            head_checked=self.head_replay.checked,
+            head_graphs=len(self.head_replay.graphs),
+            rows=sum(item["rows"] for item in stats),
+            head_rows=self.head_replay.rows,
+            fallbacks=sum(item["fallbacks"] for item in stats) + self.head_replay.fallbacks,
+        )
+        return {key: int(value) for key, value in result.items()}
+
+    def close(self):
+        if self.closed:
+            return
+        try:
+            self._exit_stack.close()
+        finally:
+            self.closed = True
+
+
+def attach(stack, runner, expert_library, head_library, verify):
+    """Install W8A8 expert and vocabulary graphs on one explicit TP8 AR target.
+
+    Every graph holds its own static operands. The supplied stack restores
+    only the instance overrides installed here, even after a partial failure.
+    """
+    from int8_experts_910a import Int8Experts, _check_layer
+    from int8_head_910a import Int8Head
+    from qwen4_trace import _dispatch_owner
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod, FusedExpertsResult
+
+    _need_task_queue()
+    if getattr(getattr(runner, "speculator", None), "model", None) is not None:
+        raise ValueError("INT8 model-RI does not support speculative workers")
+    model = runner.get_model()
+    blocks = getattr(getattr(model, "model", None), "layers", None)
+    if blocks is None or len(blocks) != 40:
+        raise ValueError("expected 40 target Qwen4 layers")
+    layers = [_dispatch_owner(block.mlp) for block in blocks]
+    if any(layer is None for layer in layers) or len({id(layer) for layer in layers}) != 40:
+        raise ValueError("expected 40 distinct target expert dispatch owners")
+    if len({id(layer.quant_method) for layer in layers}) != 40:
+        raise ValueError("expected 40 distinct target expert methods")
+    processor, head = getattr(model, "logits_processor", None), getattr(model, "lm_head", None)
+    if processor is None or head is None:
+        raise ValueError("target model requires lm_head and logits_processor")
+    if not hasattr(processor, "projection_hook"):
+        raise ValueError("expected an Ascend logits processor with a projection hook")
+    if processor.projection_hook is not None or getattr(head, "projection_hook", None) is not None:
+        raise ValueError("expected a free Ascend projection hook")
+    if getattr(head, "bias", None) is not None or head.tp_size != 8:
+        raise ValueError("INT8 model-RI requires a bias-free TP8 vocabulary head")
+    weight = head.weight.detach()
+    if tuple(weight.shape) != (31040, 2048) or weight.dtype != torch.float16:
+        raise ValueError(f"unexpected Qwen4 local head shard: {tuple(weight.shape)}")
+    device = weight.device
+    if device.type != "npu" or device.index != torch.npu.current_device():
+        raise RuntimeError("select the target NPU before installing INT8 model-RI")
+    import torch_npu
+
+    if torch_npu.npu.get_soc_version() != 102:
+        raise RuntimeError("INT8 model-RI requires an Ascend 910A worker")
+    for layer in layers:
+        _check_layer(layer, AscendUnquantizedFusedMoEMethod)
+        if layer.w13_weight.device != device or layer.w2_weight.device != device:
+            raise ValueError("expected TP8 routed expert weights on the target device")
+    inner = ExitStack()
+    try:
+        head_op = Int8Head(weight.cpu(), head_library, device)
+        head_replay = HeadReplay(head_op, verify)
+        inner.callback(head_replay.close)
+        experts, graphs = [], []
+        for layer in layers:
+            op = Int8Experts(layer.w13_weight.detach().cpu(), layer.w2_weight.detach().cpu(), expert_library, device)
+            experts.append(op)
+            graph = ExpertReplay(op, verify)
+            inner.callback(graph.close)
+            graphs.append(graph)
+        original_hook = processor.projection_hook
+        head_hook = _HeadCall(head, head_replay, _HeadProjection(head, head_op))
+        hooks = []
+
+        def restore():
+            for hook in hooks:
+                method = hook.layer.quant_method
+                if method.__dict__.get("apply") is hook:
+                    delattr(method, "apply")
+                hook.installed = False
+            if processor.projection_hook is head_hook:
+                processor.projection_hook = original_hook
+            head_hook.installed = False
+
+        inner.callback(restore)
+        processor.projection_hook = head_hook
+        for layer, graph in zip(layers, graphs, strict=True):
+            hook = _RoutedCall(layer, graph, FusedExpertsResult)
+            hooks.append(hook)
+            layer.quant_method.apply = hook
+        live = _LiveInt8(experts, graphs, hooks, head, head_replay, head_hook, processor, inner)
+        stack.callback(live.close)
+        return live
+    except BaseException:
+        inner.close()
+        raise

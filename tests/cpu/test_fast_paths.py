@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate worker configuration and evidence independently of the device."""
+
+import argparse
+import sys
+from types import SimpleNamespace as NS
+
+import pytest
+
+from tools import fast_worker_910a as fast
+
+
+def options(*flags):
+    parser = argparse.ArgumentParser()
+    fast.add_options(parser)
+    args = parser.parse_args(flags)
+    vars(args).update(
+        real=True,
+        init_only=False,
+        kv_cache_mib=256,
+        max_tokens=8,
+        mtp=False,
+        tp_size=8,
+        prompt_ids=[1, 2, 3],
+        interleave_ids=[4, 5],
+        max_num_batched_tokens=8,
+        trace=None,
+        trace_steps=None,
+        trace_prefill=None,
+        pd_role=None,
+        pd_dir=None,
+        int8_head=None,
+        int8_moe=None,
+    )
+    return args
+
+
+@pytest.fixture(autouse=True)
+def eager(monkeypatch):
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
+
+
+def test_explicit_paths_and_conflicts(tmp_path):
+    a, b = str(tmp_path / "experts.so"), str(tmp_path / "head.so")
+    for name in ("experts.so", "head.so", "pages.so"):
+        (tmp_path / name).touch()
+    page = str(tmp_path / "pages.so")
+    assert fast.configuration(options("--ri-pages", page, "--ri-int8", a, b)) == {
+        "ri_int8": (a, b),
+        "ri_pages": page,
+    }
+    for conflict in (("--ri-gdn",), ("--fused-gdn", b)):
+        with pytest.raises(ValueError, match="GDN"):
+            fast.configuration(options("--ri-pages", page, *conflict))
+    for conflict in ("--ri-experts", "--fused-moe"):
+        with pytest.raises(ValueError, match="FP16 expert hooks"):
+            fast.configuration(options("--ri-int8", a, b, conflict, a))
+    for head in (a, "missing.so"):
+        with pytest.raises(ValueError, match="distinct"):
+            fast.configuration(options("--ri-int8", a, head))
+    args = options("--ri-int8", a, b)
+    args.tp_size = 4
+    with pytest.raises(ValueError, match="TP8"):
+        fast.configuration(args)
+
+
+@pytest.mark.parametrize("change", [dict(mtp=True), dict(max_num_batched_tokens=17), dict(interleave_ids=[0] * 9)])
+def test_reject_spec_and_chunked_prompts(change):
+    args = options("--ri-int8", "moe.so", "head.so")
+    vars(args).update(change)
+    with pytest.raises(ValueError, match="unchunked"):
+        fast.configuration(args)
+
+
+def test_worker_invokes_only_selected_installers_and_restores_on_failure(monkeypatch):
+    calls = []
+    model = object()
+    runner = NS(get_model=lambda: model)
+    worker = fast.FastWorker()
+    worker.rank = 0
+    worker.model_runner = runner
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(npu=NS(get_soc_version=lambda: 102)))
+
+    def pages(stack, owner, path, verify):
+        assert (owner, path, verify) == (model, "page.so", True)
+        stack.callback(calls.append, "pages")
+        return NS(stats=lambda: {})
+
+    def int8(stack, owner, expert, head, verify):
+        assert (owner, expert, head, verify) == (runner, "moe.so", "head.so", True)
+        stack.callback(calls.append, "int8")
+        raise RuntimeError("unavailable head")
+
+    monkeypatch.setitem(sys.modules, "ri_pages_910a", NS(attach=pages))
+    monkeypatch.setitem(sys.modules, "ri_int8_910a", NS(attach=int8))
+    with pytest.raises(RuntimeError, match="unavailable head"):
+        worker.install_fast_910a({"ri_pages": "page.so", "ri_int8": ("moe.so", "head.so")}, True)
+    worker.destroy_worker_extension()
+    assert calls == ["int8", "pages"]
+    for pair in (("ri_int8", "ri_experts"), ("ri_int8", "moe"), ("ri_pages", "ri_gdn"), ("ri_pages", "gdn")):
+        with pytest.raises(ValueError, match="conflicting"):
+            worker.install_fast_910a(dict.fromkeys(pair, True), True)
+
+
+@pytest.mark.parametrize("path", ["ri_int8", "ri_pages"])
+def test_require_evidence_from_every_rank_and_every_graph(path):
+    if path == "ri_int8":
+        report = dict(
+            calls=320,
+            verify_calls=320,
+            layers=40,
+            graphs=80,
+            first_checks=80,
+            head_calls=8,
+            head_checked=8,
+            head_graphs=1,
+            rows=480,
+            head_rows=8,
+            fallbacks=0,
+        )
+        corruptions = dict(
+            verify_calls=319,
+            layers=39,
+            first_checks=79,
+            head_checked=7,
+            head_graphs=0,
+            head_rows=0,
+            rows=479,
+            fallbacks=1,
+        )
+    else:
+        report = dict(calls=150, verify_calls=150, sites=30, graphs=30, rows=300, second_column=90, remaps=0)
+        corruptions = dict(sites=29, graphs=29, verify_calls=149, rows=301, second_column=151, remaps=-1)
+
+    def check(**changes):
+        return fast.validate_reports(
+            [(i, {path: dict(report, **changes)}) for i in range(8)], 8, {path: True}, True
+        )
+
+    check()
+    for name, value in corruptions.items():
+        with pytest.raises(RuntimeError, match="coverage|Unchecked"):
+            check(**{name: value})

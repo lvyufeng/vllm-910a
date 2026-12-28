@@ -155,8 +155,13 @@ def _ssm_eager(state, q, k, v, decay, beta, store_prefix=None):
     return torch.stack(outputs, dim=0)
 
 
-def _recurrent(layer, conv, state, qkv, b, a, initial, *, conv_offset=0, spec_conv=False, store=None):
+def _recurrent(layer, conv, state, qkv, b, a, initial, *, conv_offset=0, spec_conv=False, store=None, slots=None):
     """Run one request; non-spec uses a narrow conv view, spec a wide window."""
+    pages = getattr(layer, "_ri_pages_910a", None)
+    if pages is not None and initial and slots is not None and (len(qkv) == 1 or (spec_conv and len(qkv) == 2)):
+        # This path owns both writes. Pass validated physical slots, not the
+        # request-specific conv/SSM addresses or the eager store callback.
+        return pages(slots, conv_offset, qkv, b, a)
     ri = getattr(layer, "_ri_recurrent_910a", None)
     if ri is not None and initial and (len(qkv) == 1 or (spec_conv and len(qkv) == 2)):
         return ri(conv, state, qkv, b, a, conv_offset=conv_offset, spec_conv=spec_conv, store=store)
@@ -332,6 +337,7 @@ def _forward_spec(layer, md, conv_buf, ssm, mixed_qkv, b, a, z, core_attn_out):
             conv_offset=offset,
             spec_conv=True,
             store=_store,
+            slots=slots,
         )
         if spec_z is not None:
             output = _gated_norm(layer.norm, output, spec_z[start:end].reshape_as(output))
@@ -349,6 +355,7 @@ def _forward_spec(layer, md, conv_buf, ssm, mixed_qkv, b, a, z, core_attn_out):
                 ns_b[start:end].reshape(-1, heads),
                 ns_a[start:end].reshape(-1, heads),
                 initial,
+                slots=(slot,),
             )
             if ns_z is not None:
                 output = _gated_norm(layer.norm, output, ns_z[start:end].reshape_as(output))
@@ -423,6 +430,7 @@ def forward_core_910a(layer, mixed_qkv, b, a, core_attn_out, z=None, *, metadata
             b[rows].reshape(-1, heads),
             a[rows].reshape(-1, heads),
             initial,
+            slots=(slot,),
         )
         if z is not None:
             output = _gated_norm(layer.norm, output, z[rows].reshape_as(output))

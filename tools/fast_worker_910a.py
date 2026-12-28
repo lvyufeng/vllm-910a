@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in, isolated FP16 acceleration. No hooks are installed during import."""
+"""Opt-in, isolated 910A acceleration. No hooks are installed during import."""
 
 import importlib
 import os
@@ -15,10 +15,17 @@ _LIBRARIES = {
 
 
 def add_options(parser):
-    group = parser.add_argument_group("experimental 910A FP16 execution (no defaults changed)")
+    group = parser.add_argument_group("experimental 910A execution (no defaults changed)")
     for key in _LIBRARIES:
         group.add_argument(f"--fused-{key}", metavar="DSO", help=f"Trusted local {key.upper()} library")
     group.add_argument("--ri-gdn", action="store_true", help="Replay live GDN spans on private model-RI workspaces")
+    group.add_argument("--ri-pages", metavar="DSO", help="Read and update physical GDN pages inside model-RI")
+    group.add_argument(
+        "--ri-int8",
+        nargs=2,
+        metavar=("EXPERT_DSO", "HEAD_DSO"),
+        help="Replay both target W8A8 experts and vocabulary projection on TP8 AR",
+    )
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
     group.add_argument(
         "--ri-projection", action="store_true", help="Record attention output GEMM with a private HCCL sum"
@@ -37,20 +44,31 @@ def configuration(args):
     from pathlib import Path
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
+    if args.ri_pages is not None:
+        if "gdn" in options or args.ri_gdn:
+            raise ValueError("--ri-pages cannot be combined with other GDN implementations")
+        options["ri_pages"] = args.ri_pages
     if args.ri_experts is not None:
         if "moe" in options:
             raise ValueError("--ri-experts and --fused-moe are alternative expert implementations")
         options["ri_experts"] = args.ri_experts
-    if not (options or args.ri_gdn or args.ri_qsa or args.ri_projection or args.tbe_fa is not None):
+    if not (
+        options
+        or args.ri_gdn
+        or args.ri_qsa
+        or args.ri_projection
+        or args.tbe_fa is not None
+        or args.ri_int8 is not None
+    ):
         if args.check_fast:
             raise ValueError("--check-fast needs an acceleration option")
         return None
     if not args.real or args.init_only or args.kv_cache_mib != 256 or args.max_tokens < 2:
-        raise ValueError("FP16 acceleration requires --real generation, >=2 outputs, --kv-cache-mib 256")
+        raise ValueError("910A acceleration requires --real generation, >=2 outputs, --kv-cache-mib 256")
     if any(
         (args.trace, args.trace_steps, args.trace_prefill, args.pd_role, args.pd_dir, args.int8_head, args.int8_moe)
     ):
-        raise ValueError("Test FP16 acceleration without traces, PD or INT8")
+        raise ValueError("Test 910A acceleration without traces, PD or separate eager INT8 hooks")
     if args.mtp and args.tp_size != 8:
         raise ValueError("FP16 accelerated MTP requires TP8")
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
@@ -60,11 +78,25 @@ def configuration(args):
     for k, v in options.items():
         p = Path(v)
         if p.suffix != ".so" or not p.is_file():
-            option = "--ri-experts" if k == "ri_experts" else f"--fused-{k}"
+            option = "--" + k.replace("_", "-") if k.startswith("ri_") else f"--fused-{k}"
             raise ValueError(f"{option} requires a trusted local .so file")
         options[k] = str(p.resolve())
     if args.ri_gdn:
         options["ri_gdn"] = True
+    if args.ri_int8 is not None:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            args.mtp
+            or args.max_num_batched_tokens > 16
+            or not all(1 <= len(prompt) <= args.max_num_batched_tokens for prompt in prompts)
+        ):
+            raise ValueError("Use AR with unchunked prompts of 1..16 tokens and a batch budget <=16")
+        if args.tp_size != 8 or "moe" in options or "ri_experts" in options:
+            raise ValueError("--ri-int8 requires TP8 AR without FP16 expert hooks")
+        expert, head = map(Path, args.ri_int8)
+        if any(p.suffix != ".so" or not p.is_file() for p in (expert, head)) or expert.samefile(head):
+            raise ValueError("--ri-int8 requires two distinct trusted local .so files (experts, head)")
+        options["ri_int8"] = (str(expert.resolve()), str(head.resolve()))
     if args.ri_qsa:
         options["ri_qsa"] = True
     if args.ri_projection:
@@ -83,7 +115,7 @@ def session(engine, options, tp, verify):
     try:
         ranks = engine.collective_rpc("install_fast_910a", args=(options, verify))
         if sorted(ranks) != list(range(tp)):
-            raise RuntimeError("Incomplete FP16 accelerator installation")
+            raise RuntimeError("Incomplete 910A accelerator installation")
         print(f"FAST_READY ops={sorted(options)} verify={verify} ranks={tp}", flush=True)
         yield
     except BaseException as exc:
@@ -93,14 +125,14 @@ def session(engine, options, tp, verify):
         try:
             ranks = engine.collective_rpc("release_fast_910a")
             if sorted(ranks) != list(range(tp)):
-                raise RuntimeError("Incomplete FP16 accelerator release")
+                raise RuntimeError("Incomplete 910A accelerator release")
             print(f"FAST_RELEASED ranks={tp}", flush=True)
         except Exception as error:
             if primary is None:
                 raise
             # A dead engine may reject RPCs. vLLM also invokes the worker's
             # destroy hook during shutdown. Do not mask the original error.
-            primary.add_note(f"FP16 accelerator release RPC also failed: {error}")
+            primary.add_note(f"910A accelerator release RPC also failed: {error}")
 
 
 def validate_reports(replies, tp, options, verify, previous=None):
@@ -126,6 +158,34 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
             if name == "ri_experts" and (stats["layers"] < 40 or stats["first_checks"] != stats["graphs"]):
                 raise RuntimeError(f"Incomplete expert graph coverage on rank {rank}: {stats}")
+            if name == "ri_int8":
+                prior_head = previous[rank][name]["head_calls"] if previous else 0
+                if (
+                    tp != 8
+                    or stats["layers"] != 40
+                    or stats["fallbacks"]
+                    or calls % 40
+                    or stats["rows"] % 40
+                    or not calls <= stats["rows"] <= 16 * calls
+                    or not 40 <= stats["graphs"] <= stats["verify_calls"] <= calls
+                    or stats["first_checks"] != stats["graphs"]
+                    or stats["head_calls"] <= prior_head
+                    or not 1 <= stats["head_graphs"] <= stats["head_checked"] <= stats["head_calls"]
+                    or not stats["head_calls"] <= stats["head_rows"] <= 16 * stats["head_calls"]
+                    or (verify and stats["head_calls"] != stats["head_checked"])
+                    or stats != reports[0][name]
+                ):
+                    raise RuntimeError(f"Incomplete target INT8 graph coverage on rank {rank}: {stats}")
+            if name == "ri_pages" and (
+                stats["sites"] != 30
+                or not 30 <= stats["graphs"] <= 60
+                or not stats["graphs"] <= stats["verify_calls"] <= calls
+                or not calls <= stats["rows"] <= 2 * calls
+                or not 0 <= stats["second_column"] <= calls
+                or not 0 <= stats["remaps"] <= calls
+                or stats != reports[0][name]
+            ):
+                raise RuntimeError(f"Incomplete or inconsistent GDN page coverage on rank {rank}: {stats}")
             if name == "ri_projection":
                 draft = options[name] == "mtp"
                 if (
@@ -180,10 +240,10 @@ class FastWorker:
 
     def install_fast_910a(self, options, verify):
         if getattr(self, "_fast_stack", None) is not None:
-            raise RuntimeError("FP16 acceleration is already installed")
-        pairs = ({"ri_gdn", "gdn"}, {"ri_qsa", "tbe_fa"}, {"ri_experts", "moe"})
-        if not options or any(pair <= options.keys() for pair in pairs):
-            raise ValueError("Missing or conflicting FP16 execution options")
+            raise RuntimeError("910A acceleration is already installed")
+        groups = ({"ri_gdn", "gdn", "ri_pages"}, {"ri_qsa", "tbe_fa"}, {"ri_experts", "moe", "ri_int8"})
+        if not options or any(len(group & options.keys()) > 1 for group in groups):
+            raise ValueError("Missing or conflicting 910A execution options")
         import torch_npu
 
         if os.environ.get("TASK_QUEUE_ENABLE") != "0" or torch_npu.npu.get_soc_version() != 102:
@@ -193,6 +253,14 @@ class FastWorker:
             for name, path in options.items():
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
+                elif name == "ri_pages":
+                    from ri_pages_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner.get_model(), path, verify)
+                elif name == "ri_int8":
+                    from ri_int8_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, *path, verify)
                 elif name == "ri_projection":
                     from ri_projection_910a import attach
 
