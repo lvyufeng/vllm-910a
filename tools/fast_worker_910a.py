@@ -61,6 +61,9 @@ def add_options(parser):
     group.add_argument(
         "--ri-projection", action="store_true", help="Record attention output GEMM with a private HCCL sum"
     )
+    group.add_argument(
+        "--ri-bridge", action="store_true", help="Join the expert TP sum to the next delayed HC combine and norm"
+    )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
@@ -105,6 +108,7 @@ def configuration(args):
         or args.ri_gdn
         or args.ri_qsa
         or args.ri_projection
+        or args.ri_bridge
         or args.tbe_fa is not None
         or args.ri_int8 is not None
         or args.check_segment
@@ -164,6 +168,15 @@ def configuration(args):
         options["ri_qsa"] = True
     if args.ri_projection:
         options["ri_projection"] = "mtp" if args.mtp else "ar"
+    if args.ri_bridge:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            {"stream_hc", "hc"} & options.keys()
+            or args.tp_size not in (4, 8)
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError("--ri-bridge requires TP4/8, unchunked 3..16 row prompts and no other HC hook")
+        options["ri_bridge"] = "mtp" if args.mtp else "ar"
     if args.tbe_fa is not None:
         if not args.tbe_fa or not Path(args.tbe_fa).is_dir():
             raise ValueError("--tbe-fa requires a trusted local build directory")
@@ -310,6 +323,35 @@ def _check_int8(stats, previous, verify, rank, *, draft=False):
         raise RuntimeError(f"Incomplete {role} INT8 graph coverage on rank {rank}: {stats}")
 
 
+def _bridge_coverage(stats, prior, draft, verify):
+    # 38 target transitions plus the final mixer. The draft can execute
+    # a different number of steps, so count its row shapes independently.
+    sites = 39 + int(draft)
+    fields = ("calls", "rows", "draft_calls", "draft_rows", "graphs", "verify_calls", "sites", "prefills")
+    if any(type(stats.get(k)) is not int or stats[k] < 0 for k in fields):
+        return False
+    if stats["sites"] != sites or stats["prefills"] - prior.get("prefills", 0) != sites:
+        return False
+    graphs = 0
+    for which, count in (("target", 39), ("draft", int(draft))):
+
+        def branch(report, k):
+            d = report.get("draft_" + k, 0)
+            return d if which == "draft" else report.get(k, 0) - d
+
+        calls, rows = (branch(stats, k) for k in ("calls", "rows"))
+        if not count:
+            if calls or rows:
+                return False
+            continue
+        delta = calls - branch(prior, "calls")
+        added = rows - branch(prior, "rows")
+        if calls % count or rows % count or delta <= 0 or not delta <= added <= 2 * delta:
+            return False
+        graphs += count * (1 + int(calls < rows < 2 * calls))
+    return stats["graphs"] == graphs and stats["verify_calls"] == (stats["calls"] if verify else graphs)
+
+
 def validate_reports(replies, tp, options, verify, previous=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -331,6 +373,15 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
+            if name == "ri_bridge":
+                draft = options[name] == "mtp"
+                if (
+                    tp not in (4, 8)
+                    or (draft and tp != 8)
+                    or stats != reports[0][name]
+                    or not _bridge_coverage(stats, previous[rank][name] if previous else {}, draft, verify)
+                ):
+                    raise RuntimeError(f"Incomplete expert/HC bridge coverage on rank {rank}: {stats}")
             if name == "stream_hc":
                 shapes = stats.get("stream_shapes", 0)
                 if (
@@ -471,7 +522,7 @@ class FastWorker:
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
         groups = (
-            {"hc", "stream_hc"},
+            {"hc", "stream_hc", "ri_bridge"},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
@@ -532,6 +583,12 @@ class FastWorker:
                 elif name == "ri_projection":
                     from ri_projection_910a import attach
 
+                    ops[name] = attach(stack, self.model_runner, verify)
+                elif name == "ri_bridge":
+                    from ri_bridge_910a import attach
+
+                    if path != ("mtp" if self.model_runner.speculator is not None else "ar"):
+                        raise ValueError("Expert/HC bridge mode does not match the worker")
                     ops[name] = attach(stack, self.model_runner, verify)
                 elif name in ("ri_qsa", "tbe_fa"):
                     ops[name] = _attach_qsa(stack, self.model_runner.get_model(), verify, options.get("tbe_fa"))
