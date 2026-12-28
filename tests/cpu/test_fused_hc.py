@@ -11,6 +11,7 @@ import json
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace as NS
 
 import pytest
 import torch
@@ -431,6 +432,95 @@ def test_sync_ordering_and_disable_option(fused, hc, monkeypatch, tmp_path):
     hc.hc_gate_mix(case["hidden"], case["gate"], 4)
     assert events == ["gate"]
     assert fused.stats()["sync"] is False
+
+
+@pytest.fixture
+def bound_stream(fused, monkeypatch):
+    events = []
+    stream = NS(npu_stream=0x5A, synchronize=lambda: events.append("fence"))
+    npu = NS(
+        current_stream=lambda device: stream,
+        is_current_stream_capturing=lambda: False,
+        synchronize=lambda: events.append("device"),
+    )
+    monkeypatch.setattr(torch, "npu", npu, raising=False)
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
+    monkeypatch.setattr(fused, "_synchronize", lambda device: events.append("drain"))
+    return events
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_stream_checks_before_return_and_fences_once(fused, hc, monkeypatch, tmp_path, bound_stream, verify):
+    fake = FakeLibrary(events=bound_stream)
+    _install(fused, monkeypatch, tmp_path, fake, verify=verify, sync=False, single_stream=True)
+    for n in (1, 2, 1):
+        c = _case(rows=n)
+        hc.hc_gate_mix(c["hidden"], c["gate"], 4)
+    checks = 3 if verify else 2
+    stats = fused.stats()
+    assert stats["single_stream"] and not stats["sync"]
+    assert stats["calls"] == 3 and stats["stream_checks"] == checks and stats["stream_shapes"] == 2
+    assert stats["verify_calls"] == 3 * verify
+    assert bound_stream == ["gate", "drain", "gate"] * 2 + (["gate", "drain", "gate"] if verify else ["gate"])
+    with pytest.raises(fused.FusedHCError, match="active HC"):
+        fused.install(tmp_path)
+    fused.uninstall()
+    fused.uninstall()
+    assert bound_stream.count("fence") == 1 and hc._hook is None
+
+
+@pytest.mark.parametrize("fault", ["queue", "capture", "stream"])
+def test_stream_rejects_before_reusing_injection(fused, hc, monkeypatch, tmp_path, bound_stream, fault):
+    fake = FakeLibrary(events=bound_stream)
+    _install(fused, monkeypatch, tmp_path, fake, sync=False, single_stream=True)
+    c = _case(rows=2)
+    args = c["hidden"], c["block"], c["injection"], c["weight"], 1e-6, 4
+    hc.hc_combine_norm(*args)
+    assert fake.records[0]["prev_inj_ptr"] != fake.records[1]["prev_inj_ptr"]
+    (buf,) = hc._hook._injection_buffers.values()
+    saved = buf.clone()
+    c["injection"].add_(1)
+    if fault == "queue":
+        monkeypatch.setenv("TASK_QUEUE_ENABLE", "1")
+    elif fault == "capture":
+        monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    else:
+        monkeypatch.setattr(fused, "_stream_for", lambda device: 99)
+    with pytest.raises(fused.FusedHCError, match="Single-stream HC"):
+        hc.hc_combine_norm(*args)
+    assert torch.equal(saved, buf) and len(fake.records) == 2
+    assert fused.stats()["errors"] == 1
+
+
+def test_stream_rejects_wrong_queue_at_install(fused, hc, tmp_path, monkeypatch):
+    monkeypatch.setenv("TASK_QUEUE_ENABLE", "1")
+    with pytest.raises(fused.FusedHCError, match="TASK_QUEUE_ENABLE"):
+        fused.install(_library(tmp_path), sync=False, single_stream=True)
+    assert hc._hook is None
+
+
+def test_stream_mismatch_does_not_qualify_shape(fused, hc, monkeypatch, tmp_path, bound_stream):
+    fake = FakeLibrary(events=bound_stream)
+    _install(fused, monkeypatch, tmp_path, fake, sync=False, single_stream=True)
+    case = _case(rows=1)
+    original = hc._hook._oracle.hc_gate_mix
+    monkeypatch.setattr(hc._hook._oracle, "hc_gate_mix", lambda *args: original(*args) + 1)
+    with pytest.raises(fused.FusedHCVerificationError, match="bitwise"):
+        hc.hc_gate_mix(case["hidden"], case["gate"], 4)
+    stats = fused.stats()
+    assert stats["verify_mismatches"] == 1 and stats["stream_checks"] == stats["calls"] == 0
+    assert not stats["stream_shapes"]
+
+
+def test_stream_probe_compares_after_dependent_sequence(fused, hc, monkeypatch, tmp_path, bound_stream):
+    from tools import probe_fused_hc_910a as probe
+
+    fake = FakeLibrary(events=bound_stream)
+    monkeypatch.setattr(fused, "_load_library", lambda path: fake)
+    result = probe.check_stream(fused, hc, _library(tmp_path), torch.device("cpu"), [1, 2, 5], 3)
+    assert result == dict(calls=36, shapes=12, outputs=45)
+    assert bound_stream[-1] == "fence" and bound_stream.count("drain") == 36 + 12
+    assert bound_stream[-37:-1] == ["combine", "gate", "combine", "combine"] * 9
 
 
 def test_install_uninstall_contract(fused, hc, monkeypatch, tmp_path):

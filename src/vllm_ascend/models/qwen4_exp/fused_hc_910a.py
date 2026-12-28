@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import struct
 import threading
 import weakref
@@ -82,6 +83,9 @@ def _empty_stats():
         "library": None,
         "verify": False,
         "sync": False,
+        "single_stream": False,
+        "stream_checks": 0,
+        "stream_shapes": 0,
         "calls": 0,
         "combine_norm_calls": 0,
         "norm_only_calls": 0,
@@ -180,14 +184,21 @@ def _is_fp16_2d(tensor):
 
 
 class _Runtime:
-    def __init__(self, path, verify, sync):
+    def __init__(self, path, verify, sync, *, single_stream=False, library=None):
+        if single_stream and (sync or os.environ.get("TASK_QUEUE_ENABLE") != "0"):
+            raise FusedHCError("Single-stream HC requires sync=False and TASK_QUEUE_ENABLE=0")
         self.path = path
         self.verify = verify
         self.sync = sync
         self.active = True
         self._counters = {key: 0 for key in _COUNTER_KEYS}
         self._stats_extra = _empty_stats()
-        self._lib = _load_library(path)
+        self._lib = _load_library(path) if library is None else library
+        # The reference owns independent injection, scale and parameter buffers.
+        # It calls the same DSO directly, never the installed module hook.
+        self._oracle = _Runtime(path, False, True, library=self._lib) if single_stream else None
+        self._execution = None
+        self._stream_shapes = set()
         self._combine_params = {}
         self._gate_params = {}
         self._scale_cache = {}
@@ -203,6 +214,9 @@ class _Runtime:
                 "library": str(self.path),
                 "verify": self.verify,
                 "sync": self.sync,
+                "single_stream": self._oracle is not None,
+                "stream_shapes": len(self._stream_shapes),
+                "stream_checks": self._stats_extra["stream_checks"],
                 "max_abs_error": self._stats_extra["max_abs_error"],
                 "max_rel_error": self._stats_extra["max_rel_error"],
                 "last_error": self._stats_extra["last_error"],
@@ -220,9 +234,41 @@ class _Runtime:
         self._counters["errors"] += 1
         self._stats_extra["last_error"] = f"{type(exc).__name__}: {exc}"
 
+    def _bind(self, device):
+        # Check before *any* scratch reuse, not only before submitting the DSO.
+        if os.environ.get("TASK_QUEUE_ENABLE") != "0" or torch.npu.is_current_stream_capturing():
+            raise FusedHCError("Single-stream HC cannot use a host queue or stream capture")
+        handle = _stream_for(device)
+        if self._execution is None:
+            self._execution = (device, torch.npu.current_stream(device))
+        owner, stream = self._execution
+        if owner != device or stream.npu_stream != handle:
+            raise FusedHCError("Single-stream HC device or execution stream changed")
+
+    def _check_launch(self, name, actual, *args):
+        key = (name, tuple(args[0].shape))
+        if not self.verify and key in self._stream_shapes:
+            return
+        expected = getattr(self._oracle, name)(*args)
+        pairs = zip(actual, expected, strict=True) if isinstance(actual, tuple) else [(actual, expected)]
+        for got, want in pairs:
+            a, b = got.detach().cpu().contiguous(), want.detach().cpu().contiguous()
+            if (
+                a.shape != b.shape
+                or a.dtype != b.dtype
+                or not torch.isfinite(b).all()
+                or not torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+            ):
+                self._counters["verify_mismatches"] += 1
+                raise FusedHCVerificationError(f"{name} differs bitwise from synchronized HC")
+        self._stats_extra["stream_checks"] += 1
+        self._stream_shapes.add(key)
+
     def _support(self, tensor, hc_count):
         if not _is_fp16_2d(tensor):
             return None
+        if self._oracle is not None:
+            self._bind(tensor.device)
         if isinstance(hc_count, bool) or not isinstance(hc_count, int):
             return None
         hc = hc_count
@@ -270,7 +316,15 @@ class _Runtime:
         )
 
     def _scale_for(self, weight, hc, width):
-        key = (id(weight), _version_of(weight), weight.data_ptr(), weight.numel(), weight.device, weight.dtype, width)
+        key = (
+            id(weight),
+            _version_of(weight),
+            weight.data_ptr(),
+            weight.numel(),
+            weight.device,
+            weight.dtype,
+            width,
+        )
         entry = self._scale_cache.get(key)
         if entry is not None and entry[0]() is weight:
             return entry[1]
@@ -333,6 +387,8 @@ class _Runtime:
         return params
 
     def _begin_launch(self, device):
+        if self._oracle is not None:
+            return self._execution[1].npu_stream
         stream = _stream_for(device)
         if self.sync:
             _synchronize(device)
@@ -419,6 +475,8 @@ class _Runtime:
             params = self._combine_params_for(rows, hc, width, 0, 16, eps_f, x.device)
             stream = self._begin_launch(x.device)
             self._launch_combine_norm(rows * hc, x, x, x, scale, x, normalized, params, stream)
+            if self._oracle is not None:
+                self._check_launch("grouped_gemma_rmsnorm", normalized, x, weight, eps, num_groups)
             self._counters["norm_only_calls"] += 1
             self._counters["calls"] += 1
             if self.verify:
@@ -455,6 +513,8 @@ class _Runtime:
             self._launch_combine_norm(
                 rows * hc, residual, block_output, injection, scale, combined, normalized, params, stream
             )
+            if self._oracle is not None:
+                self._check_launch("hc_combine", combined, residual, block_output, injection_logits, hc_count)
             self._counters["hc_combine_calls"] += 1
             self._counters["calls"] += 1
             if self.verify:
@@ -498,6 +558,17 @@ class _Runtime:
             self._launch_combine_norm(
                 rows * hc, residual, block_output, injection, scale, combined, normalized, params, stream
             )
+            if self._oracle is not None:
+                self._check_launch(
+                    "hc_combine_norm",
+                    (combined, normalized),
+                    residual,
+                    block_output,
+                    injection_logits,
+                    norm_weight,
+                    eps,
+                    hc_count,
+                )
             self._counters["combine_norm_calls"] += 1
             self._counters["calls"] += 1
             if self.verify:
@@ -525,6 +596,8 @@ class _Runtime:
             params = self._gate_params_for(rows, hc, width, x.device)
             stream = self._begin_launch(x.device)
             self._launch_gate_mean(rows * (width // _CHUNK), gate, x, out, params, stream)
+            if self._oracle is not None:
+                self._check_launch("hc_gate_mix", out, x, gate, hc_count)
             self._counters["gate_mean_calls"] += 1
             self._counters["calls"] += 1
             if self.verify:
@@ -537,7 +610,7 @@ class _Runtime:
             raise
 
 
-def install(path, verify=False, sync=True):
+def install(path, verify=False, sync=True, *, single_stream=False):
     """Load ``lib910a_hc.so``, register its kernels and enable the HC hook.
 
     ``path`` may be the shared library or a directory containing
@@ -547,11 +620,15 @@ def install(path, verify=False, sync=True):
     torch_npu stream before each raw launch; pass ``sync=False`` only when the
     caller guarantees that preceding torch work is already ordered (for example
     with ``TASK_QUEUE_ENABLE=0`` or an explicit flush before a captured graph).
+    ``single_stream=True`` additionally binds the worker to its first execution
+    stream, checks first use against synchronized launches and fences removal.
     """
     global _RUNTIME
     with _LOCK:
         resolved = _resolve_library(path)
-        runtime = _Runtime(resolved, bool(verify), bool(sync))
+        if _RUNTIME is not None and _RUNTIME.active and (single_stream or _RUNTIME._oracle is not None):
+            raise FusedHCError("Remove the active HC hook before changing single-stream mode")
+        runtime = _Runtime(resolved, bool(verify), bool(sync), single_stream=single_stream)
         hc_910a._set_hook(runtime)
         _RUNTIME = runtime
         return runtime.stats()
@@ -565,6 +642,8 @@ def uninstall():
         if runtime is not None:
             if hc_910a._hook is runtime:
                 hc_910a._set_hook(None)
+            if runtime.active and runtime._execution is not None:
+                runtime._execution[1].synchronize()
             runtime.active = False
             return runtime.stats()
         return _empty_stats()

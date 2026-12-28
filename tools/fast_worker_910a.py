@@ -19,6 +19,9 @@ def add_options(parser):
     group = parser.add_argument_group("experimental 910A execution (no defaults changed)")
     for key in _LIBRARIES:
         group.add_argument(f"--fused-{key}", metavar="DSO", help=f"Trusted local {key.upper()} library")
+    group.add_argument(
+        "--stream-hc", metavar="DSO", help="Submit fused HC on a single worker stream without per-launch drains"
+    )
     group.add_argument("--ri-gdn", action="store_true", help="Replay live GDN spans on private model-RI workspaces")
     group.add_argument("--ri-pages", metavar="DSO", help="Read and update physical GDN pages inside model-RI")
     group.add_argument(
@@ -72,6 +75,10 @@ def configuration(args):
     from pathlib import Path
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
+    if args.stream_hc is not None:
+        if "hc" in options or args.tp_size not in (4, 8):
+            raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
+        options["stream_hc"] = args.stream_hc
     if args.ri_pages is not None:
         if "gdn" in options or args.ri_gdn:
             raise ValueError("--ri-pages cannot be combined with other GDN implementations")
@@ -125,7 +132,7 @@ def configuration(args):
     for k, v in options.items():
         p = Path(v)
         if p.suffix != ".so" or not p.is_file():
-            option = "--" + k.replace("_", "-") if k.startswith("ri_") else f"--fused-{k}"
+            option = f"--fused-{k}" if k in _LIBRARIES else "--" + k.replace("_", "-")
             raise ValueError(f"{option} requires a trusted local .so file")
         options[k] = str(p.resolve())
     if args.ri_gdn:
@@ -324,6 +331,19 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
+            if name == "stream_hc":
+                shapes = stats.get("stream_shapes", 0)
+                if (
+                    not stats.get("single_stream")
+                    or stats.get("sync") is not False
+                    or stats.get("verify") != verify
+                    or stats.get("fallbacks") != 0
+                    or stats.get("attempts") != calls
+                    or not 1 <= shapes <= calls
+                    or shapes != reports[0][name]["stream_shapes"]
+                    or stats.get("stream_checks") != (calls if verify else shapes)
+                ):
+                    raise RuntimeError(f"Incomplete single-stream HC coverage on rank {rank}: {stats}")
             if name in ("prefill_shapes", "segment_drift") and (
                 verify or not _valid_observation(name, stats, reports[0][name], last)
             ):
@@ -451,6 +471,7 @@ class FastWorker:
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
         groups = (
+            {"hc", "stream_hc"},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
@@ -514,6 +535,11 @@ class FastWorker:
                     ops[name] = attach(stack, self.model_runner, verify)
                 elif name in ("ri_qsa", "tbe_fa"):
                     ops[name] = _attach_qsa(stack, self.model_runner.get_model(), verify, options.get("tbe_fa"))
+                elif name == "stream_hc":
+                    op = importlib.import_module(_LIBRARIES["hc"])
+                    op.install(path, verify=verify, sync=False, single_stream=True)
+                    stack.callback(op.uninstall)
+                    ops[name] = op
                 else:
                     op = importlib.import_module("ri_experts_910a" if name == "ri_experts" else _LIBRARIES[name])
                     op.install(path, verify=verify)

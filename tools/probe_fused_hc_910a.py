@@ -106,11 +106,64 @@ def run_rows(fused, hc, rows, device, repeats, eps=1e-6):
     return report
 
 
+def check_stream(fused, hc, library, device, rows, repeats):
+    """Queue changing inputs and dependent outputs, then compare after one fence."""
+    # Stage sources up front so no host-side reads, digest computation or
+    # per-call verification can hide ordering bugs in the hot sequence.
+    cases = [_to_device(make_case(n, seed=700 + i), device) for i, n in enumerate(rows * repeats)]
+
+    def run(case):
+        hidden, block, injection = case["hidden"], case["block"], case["injection"]
+        weight, gate = case["weight"], case["gate"]
+        combined, normalized = hc.hc_combine_norm(hidden, block, injection, weight, 1e-6, 4)
+        mixed = hc.hc_gate_mix(normalized, gate, 4)
+        joined = hc.hc_combine(combined, mixed, injection, 4)
+        final = hc.grouped_gemma_rmsnorm(joined, weight, 1e-6, 4)
+        return combined, normalized, mixed, joined, final
+
+    with torch.inference_mode():
+        fused.install(library, verify=False)
+        try:
+            expected = [run(case) for case in cases]
+            torch.npu.synchronize()
+            baseline = fused.stats()
+        finally:
+            fused.uninstall()
+        fused.install(library, verify=False, sync=False, single_stream=True)
+        try:
+            for case in cases[: len(rows)]:
+                run(case)  # first-use validation of each operation and shape
+            before = fused.stats()
+            actual = [run(case) for case in cases]
+        finally:
+            after = fused.uninstall()  # fence even if a launch failed
+    calls = len(cases) * 4
+    if (
+        baseline["calls"] != calls
+        or not baseline["sync"]
+        or baseline["fallbacks"]
+        or after["calls"] - before["calls"] != calls
+        or after["fallbacks"]
+        or after["sync"]
+        or after["stream_checks"] != before["stream_checks"]
+        or not after["single_stream"]
+        or after["stream_checks"] != 4 * len(set(rows))
+    ):
+        raise RuntimeError("Incomplete HC stream comparison")
+    for i, (want, got) in enumerate(zip(expected, actual, strict=True)):
+        for index, (a, b) in enumerate(zip(want, got, strict=True)):
+            a, b = a.cpu(), b.cpu()
+            if not torch.isfinite(a).all() or not torch.equal(a.view(torch.uint8), b.view(torch.uint8)):
+                raise AssertionError(f"Single-stream HC differs at case {i} output {index}")
+    return dict(calls=calls, shapes=after["stream_shapes"], outputs=len(cases) * 5)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, help="Locally built, trusted lib910a_hc.so")
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 2, 5, 8, 16, 64, 128])
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--check-stream", action="store_true", help="Also compare chained single-stream launches")
     args = parser.parse_args(argv)
     if any(not 1 <= n <= 128 for n in args.rows) or not 1 <= args.repeats <= 32:
         parser.error("require rows in [1, 128] and repeats in [1, 32]")
@@ -136,6 +189,9 @@ def main(argv=None):
         print("FUSED_HC_OK", json.dumps(final, allow_nan=False), flush=True)
     finally:
         fused.uninstall()
+    if args.check_stream:
+        report = check_stream(fused, hc, args.library, device, args.rows, args.repeats)
+        print("HC_STREAM_OK", json.dumps(report, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

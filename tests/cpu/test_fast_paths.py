@@ -117,6 +117,44 @@ def test_worker_invokes_only_selected_installers_and_restores_on_failure(monkeyp
             worker.install_fast_910a(dict.fromkeys(pair, True), True)
 
 
+@pytest.mark.parametrize("verify", [True, False])
+def test_single_stream_hc_option_and_report(tmp_path, monkeypatch, verify):
+    lib = tmp_path / "hc.so"
+    lib.touch()
+    opts = fast.configuration(options("--stream-hc", str(lib)))
+    assert opts == {"stream_hc": str(lib)}
+    with pytest.raises(ValueError, match="without --fused-hc"):
+        fast.configuration(options("--stream-hc", str(lib), "--fused-hc", str(lib)))
+    worker = fast.FastWorker()
+    worker.rank = 0
+    events = []
+    module = NS(install=lambda path, **kw: events.append((path, kw)), uninstall=lambda: events.append("off"))
+    monkeypatch.setitem(sys.modules, fast._LIBRARIES["hc"], module)
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(npu=NS(get_soc_version=lambda: 102)))
+    with pytest.raises(ValueError, match="conflicting"):
+        worker.install_fast_910a(dict(opts, hc=str(lib)), verify)
+    worker.install_fast_910a(opts, verify)
+    worker.release_fast_910a()
+    assert events == [(str(lib), dict(verify=verify, sync=False, single_stream=True)), "off"]
+    stats = dict(
+        calls=19,
+        verify_calls=19 if verify else 0,
+        attempts=19,
+        fallbacks=0,
+        sync=False,
+        single_stream=True,
+        stream_shapes=6,
+        stream_checks=19 if verify else 6,
+        verify=verify,
+    )
+    reports = [(i, {"stream_hc": dict(stats)}) for i in range(8)]
+    fast.validate_reports(reports, 8, opts, verify)
+    for key, value in dict(sync=True, single_stream=False, stream_checks=5, stream_shapes=7, fallbacks=1).items():
+        reports[5][1]["stream_hc"] = dict(stats, **{key: value})
+        with pytest.raises(RuntimeError, match="single-stream HC"):
+            fast.validate_reports(reports, 8, opts, verify)
+
+
 @pytest.mark.parametrize("path", ["ri_int8", "ri_pages"])
 def test_require_evidence_from_every_rank_and_every_graph(path):
     if path == "ri_int8":
