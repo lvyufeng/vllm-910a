@@ -27,7 +27,7 @@ def projection(n, k):
     )
 
 
-def blocks():
+def blocks(*, ba=False):
     def hc():
         return NS(hc_count=4, hc_lowrank=256, pad_size=12, input_mix_weight_down_block_inject=projection(272, 8192))
 
@@ -43,6 +43,8 @@ def blocks():
             block.mlp_hyper_connection.input_mix_weight_down_block_inject.weight[69, 1] = 2**-33
         else:
             block.linear_attn = NS(in_proj_qkvz=projection(1536, 2048))
+            if ba:
+                block.linear_attn.in_proj_ba = projection(8, 2048)
         result.append(block)
     return result
 
@@ -56,12 +58,13 @@ class CPU:
         return x.float() @ self.w.T
 
 
-def test_live_calls_verify_captured_activations_after_uninstall(monkeypatch):
+@pytest.mark.parametrize("ba", [False, True])
+def test_live_calls_verify_captured_activations_after_uninstall(monkeypatch, ba):
     monkeypatch.setattr(short, "ShortProjection", CPU)
-    layers, records, chunks = blocks(), {}, [4, 1]
+    layers, records, chunks = blocks(ba=ba), {}, [4, 1]
     with ExitStack() as stack:
-        controls = drift._install_cube(stack, layers, Method, "fake")
-        assert len(controls) == 16 and all(c.op is None for c in controls.values())
+        controls = drift._install_cube(stack, layers, Method, "fake", cube_ba=ba)
+        assert len(controls) == (19 if ba else 16) and all(c.op is None for c in controls.values())
         for j, rows in enumerate(chunks):
             for name, ctrl in controls.items():
                 p = ctrl.layer
@@ -80,6 +83,10 @@ def test_live_calls_verify_captured_activations_after_uninstall(monkeypatch):
                 elif branch == "qkv":
                     records[tag + "attn.input"] = x
                     records[tag + ("qkv_proj" if idx == "3" else "in_proj_qkvz")] = y
+                elif branch == "ba":
+                    assert ctrl.encoded.shape == (16, 2048) and not ctrl.encoded[8:].count_nonzero()
+                    assert y.shape == (rows, 8) and y.is_contiguous()
+                    records[tag + "in_proj_ba"] = y
                 else:
                     records[tag + "shared.input"], records[tag + "shared.gate_up"] = x, y
         with pytest.raises(ValueError, match="unrestored"):
@@ -89,6 +96,15 @@ def test_live_calls_verify_captured_activations_after_uninstall(monkeypatch):
         report = ctrl.verify(records, chunks)
         assert report["calls"] == chunks and report["split"] == ([69] if key == "3.mlp" else [])
         assert len(report["max_abs_to_fp64"]) == 2
+    if ba:
+        c = controls["2.ba"]
+        c.ba_padding[1][0, 0] = float("nan")
+        with pytest.raises(ValueError, match="BA padding"):
+            c.verify(records, chunks)
+        c.ba_padding[1].zero_()
+        records["1.layer.2.in_proj_ba"][0, 7] += 1
+        with pytest.raises(AssertionError, match="numerical guard"):
+            c.verify(records, chunks)
     records["1.layer.0.hc.mlp.inject"][0, 1] += 1
     with pytest.raises(AssertionError, match="numerical guard"):
         controls["0.mlp"].verify(records, chunks)
@@ -124,6 +140,43 @@ def test_control_rejects_bad_inputs_and_late_install_error():
     assert "apply" not in vars(p.quant_method)
 
 
+@pytest.mark.parametrize("layers,ba,count", [(4, False, 16), (4, True, 19), (40, False, 160), (40, True, 190)])
+def test_cube_selection_keeps_all_qsa_and_gdn_projections_distinct(monkeypatch, layers, ba, count):
+    # Exercise the full map without allocating real weights for all 40 layers.
+    targets = []
+    for i in range(40):
+        block = NS(mlp=NS(shared_expert=NS(gate_up_proj=f"{i}.shared")))
+        for side in ("attn", "mlp"):
+            hc = NS(hc_lowrank=256, hc_count=4, pad_size=12, input_mix_weight_down_block_inject=f"{i}.{side}")
+            setattr(block, side + "_hyper_connection", hc)
+        if i % 4 == 3:
+            block.self_attn = NS(qkv_proj=f"{i}.qkv")
+        else:
+            block.linear_attn = NS(in_proj_qkvz=f"{i}.qkv", in_proj_ba=f"{i}.ba")
+        targets.append(block)
+    monkeypatch.setattr(drift, "_CubeControl", lambda stack, key, projection, method, library: projection)
+    with ExitStack() as stack:
+        controls = drift._install_cube(stack, targets, Method, "fake", cube_layers=layers, cube_ba=ba)
+        assert len(controls) == count and all(k == v for k, v in controls.items())
+        assert all(int(k.split(".")[0]) < layers for k in controls)
+        assert {k for k in controls if k.endswith(".ba")} == {f"{i}.ba" for i in range(layers) if ba and i % 4 != 3}
+        with pytest.raises(ValueError, match="Too few"):
+            drift._install_cube(stack, targets[:4], Method, "fake", cube_layers=40)
+
+
+def test_last_qsa_uses_the_correct_record(monkeypatch):
+    monkeypatch.setattr(short, "ShortProjection", CPU)
+    p = projection(1536, 2048)
+    x = torch.ones(3, 2048).half()
+    with ExitStack() as stack:
+        c = drift._CubeControl(stack, "39.qkv", p, Method, "fake")
+        y = p.quant_method.apply(p, x)
+        with pytest.raises(ValueError, match="GDN layers only"):
+            drift._CubeControl(stack, "39.ba", p, Method, "fake")
+    result = c.verify({"0.layer.39.attn.input": x, "0.layer.39.qkv_proj": y}, [3])
+    assert result["max_abs_to_fp64"] == [0.0]
+
+
 def test_rank_summary_rejects_mixed_or_incomplete_coverage(tmp_path):
     cube = {
         k: dict(calls=[4, 1], source="same", split=[69] if k == "3.mlp" else [], max_abs_to_fp64=[0, 0])
@@ -139,6 +192,13 @@ def test_rank_summary_rejects_mixed_or_incomplete_coverage(tmp_path):
     assert drift.summarize_ranks(tmp_path, 8, baseline=True, cube=True)["cube_sites"] == 16
     with pytest.raises(ValueError, match="coverage"):
         drift.summarize_ranks(tmp_path, 8, baseline=True)
+    for opts in ({"cube_layers": 40}, {"cube_ba": True}):
+        with pytest.raises(ValueError, match="coverage"):
+            drift.summarize_ranks(tmp_path, 8, baseline=True, cube=True, **opts)
+        with pytest.raises(ValueError, match="requires Cube"):
+            drift.summarize_ranks(tmp_path, 8, baseline=True, **opts)
+    with pytest.raises(ValueError, match="4 or 40"):
+        drift.summarize_ranks(tmp_path, 8, baseline=True, cube=True, cube_layers=39)
     for field, bad in [("calls", [4]), ("source", "different"), ("max_abs_to_fp64", [-1, 0]), ("split", [])]:
         old = cube["3.mlp"][field]
         cube["3.mlp"][field] = bad
@@ -183,3 +243,14 @@ def test_cannot_mix_posthoc_and_live_projections(tmp_path, monkeypatch, capsys):
         probe.main()
     assert exc.value.code == 2 and "--cube-prefill needs" in capsys.readouterr().err
     assert not dest.exists()
+
+
+@pytest.mark.parametrize("flags", [["--cube-layers", "4"], ["--cube-layers", "40"], ["--cube-ba"]])
+def test_cube_scope_requires_live_controls(tmp_path, monkeypatch, capsys, flags):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"architectures": ["Qwen4ExpForCausalLM"]}))
+    monkeypatch.setenv("VLLM_ASCEND_910A", "1")
+    monkeypatch.setattr(sys, "argv", ["probe", "--model", str(tmp_path), "--real", *flags])
+    with pytest.raises(SystemExit) as exc:
+        probe.main()
+    assert exc.value.code == 2 and "require --cube-prefill" in capsys.readouterr().err

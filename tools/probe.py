@@ -249,7 +249,13 @@ def main():
     parser.add_argument(
         "--cube-prefill",
         type=Path,
-        help="Diagnostic only: use a trusted lib910a_short.so in 16 local TP8 projections of layers 0..3",
+        help="Diagnostic only: use a trusted lib910a_short.so in local TP8 projections (default: layers 0..3)",
+    )
+    parser.add_argument(
+        "--cube-layers", type=int, choices=(4, 40), help="With --cube-prefill: first 4 or all 40 target layers"
+    )
+    parser.add_argument(
+        "--cube-ba", action="store_true", help="With --cube-prefill: include the eight-output GDN B/A shards"
     )
     parser.add_argument(
         "--check-qsa",
@@ -373,6 +379,8 @@ def main():
         parser.error("--band-short-hc requires --scale-short-hc")
     if args.check_qsa and not args.cube_prefill:
         parser.error("--check-qsa requires --cube-prefill")
+    if (args.cube_layers is not None or args.cube_ba) and not args.cube_prefill:
+        parser.error("--cube-layers and --cube-ba require --cube-prefill")
     if args.check_short_cube is not None or args.cube_prefill is not None:
         library = args.check_short_cube or args.cube_prefill
         if (
@@ -530,7 +538,15 @@ def main():
         if observe_prefill:
             engine.collective_rpc(
                 "start_qwen4_prefill",
-                args=(prompt, args.pad_qkvz, args.tree_prefill, args.cube_prefill, args.check_qsa),
+                args=(
+                    prompt,
+                    args.pad_qkvz,
+                    args.tree_prefill,
+                    args.cube_prefill,
+                    args.check_qsa,
+                    args.cube_layers or 4,
+                    args.cube_ba,
+                ),
             )
         finish_args = ()
         try:
@@ -571,6 +587,8 @@ def main():
                 pad_qkvz=args.pad_qkvz,
                 tree=args.tree_prefill,
                 cube=bool(args.cube_prefill),
+                cube_layers=args.cube_layers or 4,
+                cube_ba=args.cube_ba,
             )
             print("PREFILL_DIFF", json.dumps(summary, allow_nan=False), flush=True)
         if args.trace_steps:

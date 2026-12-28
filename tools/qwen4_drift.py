@@ -179,8 +179,13 @@ def _install_tree(stack, layers, method_type, mode):
     return calls
 
 
-def _cube_sites():
-    return {f"{i}.{branch}" for i in range(4) for branch in ("qkv", "shared", "attn", "mlp")}
+def _cube_sites(layers=4, ba=False):
+    if type(layers) is not int or layers not in (4, 40) or type(ba) is not bool:
+        raise ValueError("Cube requires 4 or 40 target layers and an explicit BA choice")
+    sites = {f"{i}.{branch}" for i in range(layers) for branch in ("qkv", "shared", "attn", "mlp")}
+    if ba:
+        sites.update(f"{i}.ba" for i in _GDN_LAYERS if int(i) < layers)
+    return sites
 
 
 class _CubeControl:
@@ -200,7 +205,11 @@ class _CubeControl:
         self.prefix = f"layer.{idx}."
         self.branch = branch
         self.hc = branch in ("attn", "mlp")
-        shape = (272, 8192) if self.hc else (1536 if branch == "qkv" else 128, 2048)
+        self.gdn = idx in _GDN_LAYERS
+        self.ba_padding = []
+        if branch == "ba" and not self.gdn:
+            raise ValueError("BA projections belong to GDN layers only")
+        shape = (272, 8192) if self.hc else ({"qkv": 1536, "ba": 8, "shared": 128}[branch], 2048)
         if (
             type(self.method) is not method_type
             or projection.bias is not None
@@ -220,6 +229,10 @@ class _CubeControl:
                 raise ValueError(f"Unexpected HC split map at {key}")
         elif not torch.isfinite(self.source).all():
             raise ValueError(f"Non-finite Cube weight at {key}")
+        elif branch == "ba":
+            # Eight local B/A outputs share a tile. Never pad the token axis or
+            # expose the extra columns to the recurrent update.
+            self.encoded = torch.nn.functional.pad(self.source, (0, 0, 0, 8))
         _override(stack, self.method, "apply", self.apply)
 
     def apply(self, layer, x, bias=None):
@@ -249,10 +262,13 @@ class _CubeControl:
             if self.hc:
                 self.inverse = self.inverse.to(self.weight.device, copy=True)
         y = self.op(x)
-        if y.shape != (len(x), len(self.weight)) or y.dtype != torch.float32 or y.device != x.device:
+        if y.shape != (len(x), len(self.encoded)) or y.dtype != torch.float32 or y.device != x.device:
             raise ValueError("Unexpected Cube accumulator")
         if self.hc:
             restore_hc(y, self.inverse, self.split)
+        elif self.branch == "ba":
+            self.ba_padding.append(y[:, 8:].detach().clone())
+            y = y[:, :8].contiguous()
         self.sizes.append(len(x))
         return y.half()
 
@@ -265,6 +281,10 @@ class _CubeControl:
             or _digest(self.weight.detach().cpu().contiguous()) != _digest(self.source)
         ):
             raise ValueError(f"Incomplete Cube calls or unrestored projection at {self.key}")
+        if self.branch == "ba" and (
+            [len(y) for y in self.ba_padding] != chunks or any(y.cpu().count_nonzero() for y in self.ba_padding)
+        ):
+            raise ValueError(f"Unexpected BA padding at {self.key}")
         errors = []
         w = self.source[: 260 if self.hc else len(self.source)].double()
         for i in range(len(chunks)):
@@ -273,9 +293,10 @@ class _CubeControl:
                 tag += f"hc.{self.branch}."
                 x = records[tag + "norm"]
                 y = torch.cat([records[tag + "down"], records[tag + "inject"]], -1)
-            elif self.branch == "qkv":
+            elif self.branch in ("qkv", "ba"):
                 x = records[tag + "attn.input"]
-                y = records[tag + ("qkv_proj" if self.key == "3.qkv" else "in_proj_qkvz")]
+                name = "in_proj_qkvz" if self.gdn else "qkv_proj"
+                y = records[tag + ("in_proj_ba" if self.branch == "ba" else name)]
             else:
                 x, y = records[tag + "shared.input"], records[tag + "shared.gate_up"]
             if (
@@ -296,15 +317,20 @@ class _CubeControl:
         return dict(calls=self.sizes, source=_digest(self.source), split=list(self.split), max_abs_to_fp64=errors)
 
 
-def _install_cube(stack, layers, method_type, library):
+def _install_cube(stack, layers, method_type, library, *, cube_layers=4, cube_ba=False):
     controls = {}
-    for key in sorted(_cube_sites()):
+    sites = _cube_sites(cube_layers, cube_ba)
+    if len(layers) < cube_layers:
+        raise ValueError("Too few target layers for Cube prefill")
+    for key in sorted(sites):
         idx, branch = key.split(".")
         block = layers[int(idx)]
         if branch == "shared":
             projection = block.mlp.shared_expert.gate_up_proj
         elif branch == "qkv":
-            projection = block.self_attn.qkv_proj if idx == "3" else block.linear_attn.in_proj_qkvz
+            projection = block.linear_attn.in_proj_qkvz if idx in _GDN_LAYERS else block.self_attn.qkv_proj
+        elif branch == "ba":
+            projection = block.linear_attn.in_proj_ba
         else:
             hc = getattr(block, branch + "_hyper_connection")
             if (hc.hc_lowrank, hc.hc_count, hc.pad_size) != (256, 4, 12):
@@ -625,7 +651,9 @@ def _check_ple_history(records, chunk, layer):
 class PrefillWorker:
     """Offline worker extension; each rank retains its own first request in host memory."""
 
-    def start_qwen4_prefill(self, prompt, pad_qkvz=False, tree=None, cube=None, qsa=False):
+    def start_qwen4_prefill(
+        self, prompt, pad_qkvz=False, tree=None, cube=None, qsa=False, cube_layers=4, cube_ba=False
+    ):
         from vllm.distributed import get_tp_group
 
         if getattr(self, "_prefill_hooks", None) is not None:
@@ -634,8 +662,8 @@ class PrefillWorker:
             raise ValueError("Tree control requires the QKVZ padding baseline")
         if cube is not None and (pad_qkvz or tree is not None or not 1 <= len(prompt) <= 16):
             raise ValueError("Cube requires unpadded prefill without other controls")
-        if qsa and not cube:
-            raise ValueError("QSA controls require Cube prefill")
+        if (qsa or cube_ba or cube_layers != 4) and not cube:
+            raise ValueError("QSA and projection scope controls require Cube prefill")
         model = self.model_runner.get_model()
         if len(model.model.layers) != 40:
             raise ValueError("Expected 40 target layers")
@@ -651,7 +679,9 @@ class PrefillWorker:
             if tree is not None:
                 recorder.tree_calls = _install_tree(hooks, model.model.layers, method, tree)
             if cube is not None:
-                recorder.cube = _install_cube(hooks, model.model.layers, method, cube)
+                recorder.cube = _install_cube(
+                    hooks, model.model.layers, method, cube, cube_layers=cube_layers, cube_ba=cube_ba
+                )
             if qsa:
                 if __package__:
                     from . import qsa_control_910a
@@ -760,7 +790,7 @@ def _frozen_sites(layers, values, method_type, *, fixed_k=False):
     return result
 
 
-def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False):
+def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False, cube_layers=4, cube_ba=False):
     """Require the same observation sites on every rank before ordering differences."""
     reports = [json.loads((path / f"rank-{r}.json").read_text()) for r in range(tp)]
     chunks = reports[0]["chunks"]
@@ -775,6 +805,9 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
     expected_tree = {} if tree is None else dict.fromkeys(_tree_sites(tree), chunks)
     if cube and (tp != 8 or pad_qkvz or tree is not None or not chunks or min(chunks) < 1 or sum(chunks) > 16):
         raise ValueError("Expected isolated TP8 Cube prefill")
+    if not cube and (cube_ba or cube_layers != 4):
+        raise ValueError("Projection scope requires Cube prefill")
+    expected_cube = _cube_sites(cube_layers, cube_ba) if cube else set()
     cube_sources = {}
     first, shared, first_route = None, None, None
     first_set_change = None
@@ -813,7 +846,7 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
         if report.get("tree_calls", {}) != expected_tree:
             raise ValueError("Inconsistent tree projection coverage across ranks")
         controls = report.get("cube", {})
-        if set(controls) != (_cube_sites() if cube else set()):
+        if set(controls) != expected_cube:
             raise ValueError("Inconsistent Cube projection coverage across ranks")
         for name, stats in controls.items():
             if (
@@ -861,7 +894,7 @@ def summarize_ranks(path, tp, *, baseline, pad_qkvz=False, tree=None, cube=False
         "chunks": chunks,
         "padded_qkvz_layers": len(padded),
         **({"tree": tree, "tree_sites": len(expected_tree)} if tree else {}),
-        **({"cube_sites": len(_cube_sites())} if cube else {}),
+        **({"cube_sites": len(expected_cube)} if cube else {}),
         "reductions": reductions,
         "changed_sites": changes,
         "first": first,
