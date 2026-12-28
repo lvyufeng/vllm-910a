@@ -1,0 +1,11 @@
+vllm-ascend/0001-device-profile.patch
+vllm-ascend/0002-eager-worker.patch
+vllm-ascend/0003-fp16-ops.patch
+vllm-ascend/0004-moe-and-router.patch
+vllm-ascend/0005-gdn.patch
+vllm-ascend/0006-qwen4-qsa.patch
+vllm-ascend/0007-qwen4-ple.patch
+vllm-ascend/0008-qwen4-model-and-mtp.patch
+vllm/0001-optional-cuda-allocator.patch
+vllm/0002-qwen4-ple.patch
+vllm/0003-mamba-accepted-counts.patch

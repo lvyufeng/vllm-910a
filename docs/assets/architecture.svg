@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="566" viewBox="0 0 1120 566" role="img" aria-labelledby="title description">
+  <title id="title">vllm-910a · 从上游源码到昇腾 910A 的执行路径</title>
+  <desc id="description">构建时固定 vLLM ARM64 wheel 和 vllm-ascend 提交，应用补丁，复制 910A 新模块。运行时由启动器选择配置，上游 V1 引擎管理调度与缓存，Ascend 插件调用 910A 设备实现，通过 torch-npu 和 CANN 运行。</desc>
+  <defs>
+    <linearGradient id="paper" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#101f34"/><stop offset="1" stop-color="#091421"/>
+    </linearGradient>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#48617c" opacity=".25"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 8 4 0 8Z" fill="#7f9db8"/>
+    </marker>
+    <marker id="teal" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="#57dec9"/>
+    </marker>
+    <g id="chip" fill="#132f3c" stroke="#69dcc7" stroke-width="1.7" stroke-linecap="round">
+      <rect x="0" y="0" width="25" height="25" rx="4"/><rect x="7" y="7" width="11" height="11" rx="1.5" fill="#2d716e"/>
+      <path d="M7 -3v3m11 -3v3M7 25v3m11 -3v3M-3 7h3m-3 11h3M25 7h3m-3 11h3"/>
+    </g>
+    <style>
+      text{font-family:'DejaVu Sans',Arial,sans-serif;fill:#f0f6ff}
+      .label{font-family:'DejaVu Sans Mono',monospace;font-size:16px;font-weight:700;letter-spacing:2px;fill:#99b2ce}
+      .head{font-weight:700;font-size:22px}
+      .body{font-size:18px;fill:#c4d4e7}
+      .code{font-family:'DejaVu Sans Mono',monospace;font-size:17px;fill:#b1c7e1}
+      .blue{fill:#8dbbff}.mint{fill:#70e5cb}.gold{fill:#ffcd84}
+      .link{fill:none;stroke:#7f9db8;stroke-width:2;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1120" height="566" rx="20" fill="url(#paper)"/>
+  <rect width="1120" height="566" rx="20" fill="url(#dots)"/>
+  <g transform="translate(36 29)">
+    <path d="M0 5 11 0l11 5-11 5ZM0 11l11 5 11-5M0 17l11 5 11-5" stroke="#8dbbff" stroke-width="2.5" fill="none" stroke-linejoin="round"/>
+    <text class="label blue" x="37" y="17">01  /  BUILD</text>
+  </g>
+  <g transform="translate(480 29)">
+    <path d="M2 2 19 11 2 20Z" fill="none" stroke="#70e5cb" stroke-width="2.5" stroke-linejoin="round"/>
+    <text class="label mint" x="36" y="17">02  /  INFERENCE</text>
+    <text class="code" x="603" y="17" text-anchor="end">FP16  ·  eager  ·  TP4 / TP8</text>
+  </g>
+  <path d="M409 130H432V322Q432 340 414 340H221" stroke="#7f9db8" stroke-width="2" fill="none"/>
+  <circle cx="221" cy="340" r="4" fill="#b1c7e1"/>
+  <path class="link" d="M221 307V373"/>
+  <path d="M409 442H434Q449 442 449 427V298Q449 283 464 283H479" fill="none" stroke="#57dec9" stroke-width="2.8" marker-end="url(#teal)"/>
+  <path class="link" d="M784 137V172"/>
+  <path class="link" d="M784 432V469"/>
+  <rect x="34" y="72" width="375" height="118" rx="14" fill="#182d49" stroke="#3e6086"/>
+  <text class="head blue" x="58" y="107">Pinned upstream</text>
+  <text class="body" x="58" y="141">vLLM · ARM64 wheel</text>
+  <text class="body" x="58" y="168">vllm-ascend · Git commit</text>
+  <g transform="translate(358 94)" fill="none" stroke="#8dbbff" stroke-width="2.5" stroke-linecap="round">
+    <rect x="0" y="9" width="21" height="16" rx="3"/><path d="M4 9V6a6.5 6.5 0 0 1 13 0v3M10.5 16v3"/>
+  </g>
+  <rect x="34" y="211" width="375" height="96" rx="14" fill="#2d2a2a" stroke="#805c3d"/>
+  <text class="head gold" x="58" y="249">910A adaptation</text>
+  <text class="code" x="58" y="282">patches/series  +  src/</text>
+  <path d="m365 235-7 8 7 8m12-16 7 8-7 8" fill="none" stroke="#ffcd84" stroke-width="2.5" stroke-linecap="round"/>
+  <rect x="34" y="374" width="375" height="158" rx="14" fill="#103338" stroke="#3a8e83"/>
+  <text class="head mint" x="58" y="411">build.sh</text>
+  <text class="body" x="58" y="446">Verify SHA-256 · apply patches</text>
+  <text class="body" x="58" y="474">Add modules · write manifest</text>
+  <text class="code mint" x="58" y="508">build/runtime/</text>
+  <rect x="480" y="72" width="606" height="65" rx="13" fill="#172c43" stroke="#3e6086"/>
+  <text class="head" x="504" y="112">launcher.sh</text>
+  <text class="body" x="1060" y="111" text-anchor="end">Profile  +  Qwen4-35B-A3B</text>
+  <rect x="480" y="174" width="606" height="257" rx="16" fill="#101e30" stroke="#59c7ba" stroke-width="1.8"/>
+  <text class="label mint" x="503" y="206">ISOLATED RUNTIME</text>
+  <text class="code" x="1061" y="206" text-anchor="end">run.sh</text>
+  <rect x="498" y="225" width="570" height="53" rx="8" fill="#1b3656"/>
+  <text class="head blue" x="516" y="259">vLLM V1</text>
+  <text class="body" x="1048" y="258" text-anchor="end">Scheduler · hybrid cache · MTP</text>
+  <rect x="498" y="288" width="570" height="53" rx="8" fill="#1b3656"/>
+  <text class="head blue" x="516" y="322">vllm-ascend</text>
+  <text class="body" x="1048" y="321" text-anchor="end">NPU worker · Qwen4Exp</text>
+  <rect x="498" y="351" width="570" height="60" rx="8" fill="#332e2b"/>
+  <text class="head gold" x="516" y="389">910A modules</text>
+  <text class="body" x="1048" y="388" text-anchor="end">QSA · GDN · PLE · HC · MoE</text>
+  <rect x="480" y="471" width="606" height="61" rx="13" fill="#103338" stroke="#3a8e83"/>
+  <text x="505" y="508" class="body">torch-npu  /  CANN</text>
+  <path d="M709 486v31" stroke="#3c655f" stroke-width="2"/>
+  <text x="731" y="508" class="head mint">910A</text>
+  <g transform="translate(799 489)">
+    <use href="#chip"/><use href="#chip" x="33"/><use href="#chip" x="66"/><use href="#chip" x="99"/>
+    <path d="M135 -5v36" stroke="#72bbaf" stroke-dasharray="3 4"/>
+    <use href="#chip" x="146"/><use href="#chip" x="179"/><use href="#chip" x="212"/><use href="#chip" x="245"/>
+  </g>
+</svg>

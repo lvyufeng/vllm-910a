@@ -21,7 +21,6 @@ class LauncherError(Exception):
 
 
 _PROFILE_INTS = {
-    "TP_SIZE": (8, 8),
     "MAX_MODEL_LEN": (128, 128),
     "MAX_NUM_SEQS": (1, 1),
     "KV_CACHE_MIB": (1, 1048576),
@@ -52,7 +51,11 @@ def parse_profile(path: Path) -> dict[str, object]:
             raise LauncherError(f"{path}:{lineno}: duplicate profile key {key}")
         if value == "":
             raise LauncherError(f"{path}:{lineno}: {key} must not be empty")
-        if key in _PROFILE_INTS:
+        if key == "TP_SIZE":
+            if value not in ("4", "8"):
+                raise LauncherError(f"{path}:{lineno}: TP_SIZE must be 4 or 8")
+            values[key] = int(value)
+        elif key in _PROFILE_INTS:
             low, high = _PROFILE_INTS[key]
             if not _UINT_RE.fullmatch(value) or not low <= int(value) <= high:
                 raise LauncherError(f"{path}:{lineno}: {key} must be in {low}..{high}, got {value!r}")
@@ -75,6 +78,8 @@ def parse_profile(path: Path) -> dict[str, object]:
     tokens = values.setdefault("SPECULATIVE_TOKENS", 0)
     if (method, tokens) not in (("none", 0), ("mtp", 1)):
         raise LauncherError(f"{path}: only none/0 or mtp/1 speculative settings are supported")
+    if values["TP_SIZE"] == 4 and method != "none":
+        raise LauncherError(f"{path}: TP4 profiles currently support AR only")
     if method == "mtp" and min(values["MAX_TOKENS"], values["MAX_BATCHED_TOKENS"]) < 2:
         raise LauncherError(f"{path}: MTP requires at least two output tokens and batch slots")
     return values
@@ -269,6 +274,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_config:
             print(format_config(config))
             return 0
+        if config["profile"]["TP_SIZE"] == 4:
+            # Never guess which half of an eight-card host belongs to this engine.
+            cards = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
+            if len(cards) != 4 or not all(_UINT_RE.fullmatch(c) for c in cards) or len(set(map(int, cards))) != 4:
+                raise LauncherError("TP4 requires four distinct device IDs in ASCEND_RT_VISIBLE_DEVICES")
         return subprocess.run(config["command"], cwd=str(REPO_ROOT), check=False).returncode
     except (LauncherError, OSError) as exc:
         print(f"launcher: error: {exc}", file=sys.stderr)

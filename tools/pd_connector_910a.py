@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Diagnostic single-request PD handoff connector for 910A (vLLM 0.35).
+"""Diagnostic single-request PD handoff connector for 910A (vLLM V1).
 
 Prefill (producer) saves the KV pages of its first request in ``wait_for_save``
 at the end of the prefill forward; decode (consumer) restores them

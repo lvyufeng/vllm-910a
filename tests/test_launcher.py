@@ -9,6 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = ROOT / "launcher.sh"
+AR4 = "experimental/4x910a/qwen4-35b-a3b/fp16/ar.env"
 AR = "experimental/8x910a/qwen4-35b-a3b/fp16/ar.env"
 MTP = "experimental/8x910a/qwen4-35b-a3b/fp16/mtp1.env"
 
@@ -43,6 +44,7 @@ def command_args(fields):
 def test_validate_profiles_and_exclusivity():
     result = run_launcher("--validate-profiles")
     assert result.returncode == 0, result.stderr
+    assert f"VALID {AR4}" in result.stdout
     assert f"VALID {AR}" in result.stdout
     assert f"VALID {MTP}" in result.stdout
     assert run_launcher("--validate-profiles", "--print-config").returncode != 0
@@ -115,6 +117,31 @@ def test_print_config_real_ar_and_dummy_mtp():
     assert config_fields(run_launcher("--print-config", "--profile", AR, "--model", "/tmp/qwen4"))["MODE"] == "real"
 
 
+def test_tp4_preview_and_device_isolation(monkeypatch):
+    args = ["--profile", AR4, "--model", "/tmp/qwen4", "--real"]
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    preview = config_fields(run_launcher("--print-config", *args))
+    assert preview["TP_SIZE"] == "4" and "--mtp" not in command_args(preview)
+    command = command_args(preview)
+    assert command[command.index("--tp-size") + 1] == "4"
+    launched = []
+
+    def fake_run(command, **kwargs):
+        launched.append((os.environ["ASCEND_RT_VISIBLE_DEVICES"], command))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(launch.subprocess, "run", fake_run)
+    assert launch.main(args) == 2
+    for devices in ("0,1,2", "0,1,2,02", "0,1,2,x", "0,1,2,3,4,5,6,7"):
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", devices)
+        assert launch.main(args) == 2
+    assert not launched
+    for devices in ("0,1,2,3", "4,5,6,7"):
+        monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", devices)
+        assert launch.main(args) == 0
+        assert launched[-1] == (devices, command)
+
+
 def test_execution_requires_explicit_real_or_dummy(monkeypatch):
     calls = []
 
@@ -182,6 +209,8 @@ LOGPROBS=5
     [
         BASE_PROFILE + "MODEL_PATH=/tmp/model\n",
         BASE_PROFILE + "DEVICE=910A\n",
+        BASE_PROFILE.replace("TP_SIZE=8", "TP_SIZE=6"),
+        BASE_PROFILE.replace("TP_SIZE=8", "TP_SIZE=4") + "SPECULATIVE_METHOD=mtp\nSPECULATIVE_TOKENS=1\n",
         BASE_PROFILE + "SHELL=/bin/sh\n",
         BASE_PROFILE + "TP_SIZE=\n",
         BASE_PROFILE + "TP_SIZE=8\n",

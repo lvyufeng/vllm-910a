@@ -1,7 +1,7 @@
 """Load an editable 910A overlay module without installing vLLM.
 
-By default modules are read directly from the checkout's assembled overlay at
-``runtime/ascend910a/overlay/vllm_ascend/``.  Set ``LATEST_ASCEND_ROOT`` to the
+By default modules are read directly from the checkout's editable overlay at
+``src/vllm_ascend/``. Set ``LATEST_ASCEND_ROOT`` to the
 root containing an assembled ``vllm_ascend/`` tree to test another placement.
 """
 
@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
-_DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "runtime/ascend910a/overlay"
+_DEFAULT_ROOT = Path(__file__).resolve().parents[2] / "src"
 
 
 def load_overlay(relative):

@@ -261,6 +261,22 @@ def test_greedy_rejection_accept_reject_chunk_placeholder_tie_nan():
     assert num_rejected.tolist() == [0, 1, 0, 1, 1, 0]
 
 
+def test_greedy_draft_temperature_uses_only_active_request_slots():
+    logits, draft, cu, pos, idx, exp_idx, local, temp, seed = _greedy_batch()
+    args = (logits, None, draft, cu, pos, idx, exp_idx, local, temp, seed, 1)
+    expected = spec.rejection_sample(*args)
+    separate = torch.ones_like(temp)
+    separate[idx.long()] = 0.0
+    for buf in (temp, separate):
+        result = spec.rejection_sample(*args, draft_temperature=buf)
+        assert all(torch.equal(x, y) for x, y in zip(result, expected, strict=True))
+    separate[9] = 0.25
+    with pytest.raises(NotImplementedError, match="greedy drafting"):
+        spec.rejection_sample(*args, draft_temperature=separate)
+    with pytest.raises(ValueError, match="same shape"):
+        spec.rejection_sample(*args, draft_temperature=temp[:-1])
+
+
 def test_greedy_rejection_empty_batch():
     logits = torch.empty((0, 10))
     draft = torch.empty(0, dtype=torch.int32)
@@ -443,6 +459,20 @@ def test_patch_binds_spec_hooks_and_ctor_contract(monkeypatch):
     assert rs_module._flatten_sampled_kernel is spec_module.flatten_sampled_kernel
     assert rs_module.get_num_sampled_and_rejected is patch_module.get_num_sampled_and_rejected
     assert sample_modules["logprob"].compute_token_logprobs is eager_module.compute_token_logprobs
+
+    # AR supplies an output-only buffer; mask incomplete prefills and padding.
+    counts = torch.full((4,), -99, dtype=torch.int32)
+    seq, idx, prefill = torch.tensor([3, 2, 3]), torch.tensor([1, 0, -1]), torch.tensor([5, 3])
+    sampled, rejected = sample_modules["sampler"].get_num_sampled_and_rejected(
+        counts, seq, torch.arange(4), idx, prefill, single_token=True
+    )
+    assert sampled is counts and sampled.tolist() == [1, 0, 0, -99]
+    assert rejected[:3].tolist() == [0, 0, 0]
+    # MTP keeps counts from verification, including a rejected draft.
+    sampled, rejected = rs_module.get_num_sampled_and_rejected(
+        torch.tensor([2, 1]), torch.tensor([4, 5]), torch.tensor([0, 2, 4]), idx[:2], prefill
+    )
+    assert sampled.tolist() == [2, 1] and rejected.tolist() == [0, 1]
 
     spec_config = SimpleNamespace(
         num_speculative_tokens=1,

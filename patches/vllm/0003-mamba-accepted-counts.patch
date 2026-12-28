@@ -1,0 +1,24 @@
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 8ce3432..0fdb168 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from collections.abc import Mapping
+ from dataclasses import dataclass
+ from typing import Any
+@@ -397,7 +398,11 @@ class MambaHybridModelState(DefaultModelState):
+         # Mamba treats num_accepted_tokens=1 as the neutral non-spec value.
+         num_reqs = idx_mapping.shape[0]
+         if num_reqs:
+-            if not isinstance(num_sampled, int):
++            if os.environ.get("VLLM_ASCEND_910A") == "1":
++                from vllm_ascend.worker.v2.batch_910a import update_num_accepted
++
++                update_num_accepted(idx_mapping, num_sampled, self.num_accepted_tokens_gpu)
++            elif not isinstance(num_sampled, int):
+                 # idx_mapping may contain -1 sentinels (filtered rows) under PP; the
+                 # kernel skips them rather than scattering with a host-side gather.
+                 _scatter_num_accepted_kernel[(num_reqs,)](

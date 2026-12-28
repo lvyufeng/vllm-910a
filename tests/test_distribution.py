@@ -9,14 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from tools import build, install
+from scripts import build, install
 
 
 def test_locked_inputs_and_patch_inventory():
     cfg = build.release()
     queue, baseline, new = build.recipe()
     assert cfg["SOC_VERSION"] == "ascend910a"
-    assert cfg["VLLM_WHEEL_URL"].endswith(f"vllm-{cfg['VLLM_VERSION']}-cp38-abi3-manylinux_2_28_aarch64.whl")
+    assert cfg["VLLM_WHEEL_URL"].endswith(f"vllm-{cfg['VLLM_VERSION']}-cp311-abi3-manylinux_2_28_aarch64.whl")
     assert {p.parent.name for p in queue} == {"vllm", "vllm-ascend"}
     assert any(p.startswith("vllm/") for p in baseline)
     assert "vllm_ascend/patch/worker/patch_910a.py" in new
@@ -47,7 +47,7 @@ def test_existing_build_refused_even_if_empty(tmp_path):
     out = tmp_path / "live"
     out.mkdir()
     p = subprocess.run(
-        [sys.executable, "-I", build.ROOT / "tools/build.py", "--output", out, "--offline"],
+        [sys.executable, "-I", build.ROOT / "scripts/build.py", "--output", out, "--offline"],
         capture_output=True,
         text=True,
         check=False,
@@ -57,9 +57,9 @@ def test_existing_build_refused_even_if_empty(tmp_path):
 
 
 def test_series_rejects_missing_duplicate_and_unlisted_changes(tmp_path, monkeypatch):
-    root = tmp_path / "recipe"
-    shutil.copytree(build.RUNTIME, root)
-    monkeypatch.setattr(build, "RUNTIME", root)
+    root = tmp_path / "patches"
+    shutil.copytree(build.PATCHES, root)
+    monkeypatch.setattr(build, "PATCHES", root)
     path = root / "series"
     lines = path.read_text().splitlines(keepends=True)
     for changed in (lines[1:], lines + lines[:1], ["../outside.patch\n"]):
@@ -81,9 +81,9 @@ def test_modified_input_never_reaches_patch(tmp_path):
 
 
 def test_stale_overlay_or_corrupted_bundle_rejected_before_install(tmp_path, monkeypatch):
-    root = tmp_path / "recipe"
-    shutil.copytree(build.RUNTIME, root)
-    monkeypatch.setattr(build, "RUNTIME", root)
+    root = tmp_path / "src"
+    shutil.copytree(build.SOURCE, root)
+    monkeypatch.setattr(build, "SOURCE", root)
     runtime = tmp_path / "artifacts"
     runtime.mkdir()
     manifest = {"files": {}, "recipe": build.recipe_hash(), "release": build.release()}
@@ -92,7 +92,7 @@ def test_stale_overlay_or_corrupted_bundle_rejected_before_install(tmp_path, mon
     with pytest.raises(ValueError, match="Runtime files changed"):
         install.install(runtime, tmp_path / "output")
     assert not (tmp_path / "output").exists()
-    next((root / "overlay").rglob("*.py")).write_text("pass\n")
+    next(root.rglob("*.py")).write_text("pass\n")
     with pytest.raises(ValueError, match="overlay changed"):
         build.verify(runtime, manifest["release"])
 
@@ -120,12 +120,27 @@ def test_package_discovery_cannot_fall_back_to_system_packages(tmp_path, monkeyp
     assert p.returncode and "No assembled runtime" in p.stderr
 
 
+def test_launch_refuses_stale_release_before_running_user_code(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHON", sys.executable)
+    monkeypatch.setenv("VLLM_910A_RUNTIME", str(tmp_path))
+    manifest = tmp_path / build.MANIFEST
+    cfg = build.release()
+    run = [build.ROOT / "run.sh", "-c", "print('entered probe')"]
+    for key in ("VLLM_VERSION", "VLLM_ASCEND_COMMIT", "VLLM_WHEEL_SHA256"):
+        manifest.write_text(json.dumps({"release": {**cfg, key: "stale"}}))
+        result = subprocess.run(run, capture_output=True, text=True)
+        assert result.returncode and "release mismatch" in result.stderr and not result.stdout
+    manifest.write_text(json.dumps({"release": cfg}))
+    result = subprocess.run(run, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "entered probe"
+
+
 @pytest.mark.parametrize(
     "args", [["--bad"], ["--assembled", ""], ["--assembled", "--bad"], ["--assembled", "x", "y"]]
 )
 def test_release_check_rejects_unknown_selection(args, monkeypatch):
     monkeypatch.setenv("PYTHON", "/bin/false")
-    result = subprocess.run([build.ROOT / "tools/check-release.sh", *args], capture_output=True, text=True)
+    result = subprocess.run([build.ROOT / "scripts/check-release.sh", *args], capture_output=True, text=True)
     assert result.returncode == 2 and "Usage:" in result.stderr
 
 
@@ -133,9 +148,9 @@ def test_release_check_rejects_unknown_selection(args, monkeypatch):
 def test_release_check_keeps_explicit_runtime_consistent(tmp_path, monkeypatch, candidate):
     # Never call pytest recursively, even if the release check unexpectedly falls through.
     root = tmp_path / "source"
-    script = root / "tools/check-release.sh"
+    script = root / "scripts/check-release.sh"
     script.parent.mkdir(parents=True)
-    shutil.copy(build.ROOT / "tools/check-release.sh", script)
+    shutil.copy(build.ROOT / "scripts/check-release.sh", script)
     for rel in (
         "build.sh",
         "run.sh",

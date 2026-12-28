@@ -18,7 +18,8 @@ def test_upstream_config_is_default_and_legacy_is_rejected(tmp_path):
 
     # No --upstream is needed: the only supported target is Qwen4ExpForCausalLM.
     subprocess.run(cmd, check=True)
-    current_path = tmp_path / "model-vllm35" / "config.json"
+    current_path = tmp_path / "model-vllm36" / "config.json"
+    assert not (tmp_path / "model-vllm35").exists()
     assert not (tmp_path / "model-text").exists()
     current = json.loads(current_path.read_text())
     assert current["architectures"] == ["Qwen4ExpForCausalLM"]
@@ -44,7 +45,7 @@ def test_upstream_config_is_default_and_legacy_is_rejected(tmp_path):
         assert legacy_config.read_bytes() == legacy_bytes
 
     # Symlinked configs are replaced, never followed into another stack.
-    legacy_link = tmp_path / "model-vllm35" / "config.json"
+    legacy_link = current_path
     before = legacy_config.read_bytes()
     legacy_link.unlink()
     legacy_link.symlink_to(legacy_config)

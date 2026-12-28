@@ -1,1 +1,1 @@
-"""Build, deployment and offline diagnostics for the 910A distribution."""
+"""Launch, device probes and offline diagnostics for the 910A distribution."""

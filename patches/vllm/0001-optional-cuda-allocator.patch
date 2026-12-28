@@ -1,0 +1,26 @@
+diff --git a/vllm/device_allocator/cumem.py b/vllm/device_allocator/cumem.py
+index de258a6..c070fa0 100644
+--- a/vllm/device_allocator/cumem.py
++++ b/vllm/device_allocator/cumem.py
+@@ -12,6 +12,7 @@ import atexit
+ import ctypes
+ import gc
+ import mmap
++import os
+ from collections.abc import Collection, Generator
+ from contextlib import contextmanager
+ from typing import Any
+@@ -52,7 +53,12 @@ try:
+     lib_name = find_loaded_library("cumem_allocator")
+     libcudart = CudaRTLibrary()
+     cumem_available = True
+-except ModuleNotFoundError:
++except ImportError as exc:
++    # The CUDA wheel can be present on a 910A host without libcuda.
++    if not isinstance(exc, ModuleNotFoundError) and not (
++        os.getenv("VLLM_ASCEND_910A") == "1" and "libcuda.so" in str(exc)
++    ):
++        raise
+     # only cuda and rocm platforms support cumem allocator
+     init_module = None
+     python_create_and_map = None

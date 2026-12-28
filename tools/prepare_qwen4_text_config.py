@@ -35,7 +35,7 @@ SUPPORT_FILES = [
     "processor_config.json",
 ]
 
-UPSTREAM_SUFFIX = "-vllm35"
+UPSTREAM_SUFFIX = "-vllm36"
 
 
 def text_config(outer: dict) -> dict:

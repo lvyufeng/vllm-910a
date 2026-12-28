@@ -18,7 +18,21 @@ export TORCH_DEVICE_BACKEND_AUTOLOAD=0 OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 PYTHONDONTWRITEBYTECODE=1
 # Keep the interpreter's own libraries before supplemental, independently
 # verified dependencies. Never inherit a stub or previous vLLM via PYTHONPATH.
-site=$("$python" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+# A source update must not silently run new probes against a previous build.
+# Installed prefixes carry the same input lock, even without the build scripts.
+site=$("$python" -I - "$root/PROJECT_RELEASE.env" "$runtime/runtime-910a.json" <<'PY'
+import json
+import sys
+import sysconfig
+from pathlib import Path
+
+lock, manifest = map(Path, sys.argv[1:])
+settings = dict(line.split("=", 1) for line in lock.read_text().splitlines() if line and not line.startswith("#"))
+if json.loads(manifest.read_text()).get("release") != settings:
+    sys.exit("Runtime release mismatch. Select a matching prefix or rebuild in a new directory.")
+print(sysconfig.get_path("purelib"))
+PY
+)
 paths=("$runtime" "$root/tools" "$site")
 if [[ -n "${VLLM_910A_DEPS:-}" ]]; then
     deps=$(cd -- "$VLLM_910A_DEPS" && pwd -P)
