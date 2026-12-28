@@ -81,33 +81,33 @@ def _routed(layer, x, weights, ids):
 
 
 class _Mix:
-    def __init__(self, hc, owner):
-        if (owner.hc_lowrank, owner.hc_count, owner.pad_size) != (256, 4, 12) or not owner.use_combine:
+    def __init__(self, hc, owner, *, final=False):
+        if (owner.hc_lowrank, owner.hc_count, owner.pad_size) != (256, 4, 0 if final else 12) or (
+            owner.use_combine == final
+        ):
             raise ValueError("Unexpected HC dimensions in the ordered segment")
         self.hc, self.owner = hc, owner
-        self.down = _Linear(owner.input_mix_weight_down_block_inject, 260, 8192, padding=12)
+        self.final = final
+        if final:
+            self.down = _Linear(owner.input_mix_weight_down, 256, 8192)
+        else:
+            self.down = _Linear(owner.input_mix_weight_down_block_inject, 260, 8192, padding=12)
         self.up = _Linear(owner.input_mix_weight_up, 8192, 256)
 
     def __call__(self, pending):
         hidden, norm = self.hc.hc_combine_norm(
             *pending, self.owner.hc_norm.weight, self.owner.config.rms_norm_eps, 4
         )
-        low, injection = self.down(norm).split((256, 4), dim=-1)
+        low, injection = self.down(norm), None
+        if not self.final:
+            low, injection = low.split((256, 4), dim=-1)
         gate = self.up(self.hc.hc_silu(low, 4))
         return hidden, self.hc.hc_gate_mix(norm, gate, 4), injection
 
 
-class _OrderedBlock:
-    def __init__(self, block, hc):
-        attn, mlp = block.linear_attn, block.mlp
-        tp = attn.tp_size
-        if tp not in (4, 8):
-            raise ValueError("Ordered control requires TP4/TP8")
-        self.attn_mix = _Mix(hc, block.attn_hyper_connection)
-        self.mlp_mix = _Mix(hc, block.mlp_hyper_connection)
-        self.qkvz = _Linear(attn.in_proj_qkvz, 12288 // tp, 2048)
-        self.ba = _Linear(attn.in_proj_ba, 64 // tp, 2048)
-        self.out = _Linear(attn.out_proj, 2048, 4096 // tp)
+class _OrderedExperts:
+    def __init__(self, mlp, tp):
+        self.mlp = mlp
         self.router = _Linear(mlp.experts.gate, 256, 2048, router=True)
         width = 512 if mlp.replicate_shared_expert else 512 // tp
         shared = mlp.shared_expert
@@ -115,7 +115,8 @@ class _OrderedBlock:
         self.down = _Linear(shared.down_proj, 2048, width)
         self.gate = _Linear(shared.expert_gate, 1, 2048)
 
-    def experts(self, mlp, x, reduce):
+    def __call__(self, x, reduce):
+        mlp = self.mlp
         routed = mlp.experts.routed_experts
         weights, ids = routed._select_experts(x, self.router(x), enable_force_load_balance=False)
         local = _routed(routed, x, weights, ids)
@@ -124,6 +125,20 @@ class _OrderedBlock:
         if mlp.replicate_shared_expert:
             return reduce(local) + shared
         return reduce(shared + local)
+
+
+class _OrderedBlock:
+    def __init__(self, block, hc):
+        attn = block.linear_attn
+        tp = attn.tp_size
+        if tp not in (4, 8):
+            raise ValueError("Ordered control requires TP4/TP8")
+        self.attn_mix = _Mix(hc, block.attn_hyper_connection)
+        self.mlp_mix = _Mix(hc, block.mlp_hyper_connection)
+        self.qkvz = _Linear(attn.in_proj_qkvz, 12288 // tp, 2048)
+        self.ba = _Linear(attn.in_proj_ba, 64 // tp, 2048)
+        self.out = _Linear(attn.out_proj, 2048, 4096 // tp)
+        self.experts = _OrderedExperts(block.mlp, tp)
 
 
 def ordered_executor(blocks, hc, attention):
@@ -136,6 +151,6 @@ def ordered_executor(blocks, hc, attention):
         core, updates = attention(block.linear_attn, history, state, plan.qkvz(x), plan.ba(x), x.dtype)
         attn = reduce(plan.out(core))
         hidden, x, injection = plan.mlp_mix((hidden, attn, injection))
-        return (hidden, plan.experts(block.mlp, x, reduce), injection), updates
+        return (hidden, plan.experts(x, reduce), injection), updates
 
     return execute

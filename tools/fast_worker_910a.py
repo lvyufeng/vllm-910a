@@ -36,6 +36,11 @@ def add_options(parser):
         help="Check private fixed-order products for repeatability; report upstream drift separately",
     )
     group.add_argument(
+        "--check-draft-suffix",
+        action="store_true",
+        help="Check private TP8 k=1 replay from gated draft QSA rows to both predictor outputs",
+    )
+    group.add_argument(
         "--check-prefill-shapes", action="store_true", help="Measure original and padded prompt projection drift"
     )
     group.add_argument(
@@ -79,6 +84,7 @@ def configuration(args):
         or args.ri_int8 is not None
         or args.check_segment
         or args.check_ordered_segment
+        or args.check_draft_suffix
         or args.observe_segment
         or args.check_prefill_shapes
         or args.ri_prompt
@@ -145,6 +151,17 @@ def configuration(args):
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-ordered-segment alone with --check-fast and TP4/TP8")
         options["ordered_segment"] = True
+    if args.check_draft_suffix:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            options
+            or not args.check_fast
+            or not args.mtp
+            or args.tp_size != 8
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError("Use --check-draft-suffix alone with --check-fast, TP8 MTP and 3..16 unchunked rows")
+        options["draft_suffix"] = True
     if args.observe_segment or args.check_prefill_shapes:
         if options or args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Read-only drift observations cannot qualify or replace computation")
@@ -199,8 +216,13 @@ def _valid_observation(name, stats, baseline, last):
     drift, calls = stats.get("drift", {}), stats["calls"]
     if not drift or not all(math.isfinite(d["max_abs"]) and d["max_abs"] >= 0 for d in drift.values()):
         return False
-    if name in ("segment_drift", "ordered_segment"):
-        ordered = name == "ordered_segment"
+    if name in ("segment_drift", "ordered_segment", "draft_suffix"):
+        ordered = name != "segment_drift"
+        if name == "draft_suffix":
+            if stats["graphs"] != 1 + int(calls < stats["rows"] < 2 * calls):
+                return False
+        elif not (0 <= stats["second_column"] <= calls and 0 <= stats["remaps"] < calls):
+            return False
         return (
             set(drift) == {"live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri"}
             and stats["verify_calls"] == (calls if ordered else 0)
@@ -216,8 +238,6 @@ def _valid_observation(name, stats, baseline, last):
             )
             and 1 <= stats["graphs"] <= min(calls, 2)
             and calls <= stats["rows"] <= 2 * calls
-            and 0 <= stats["second_column"] <= calls
-            and 0 <= stats["remaps"] < calls
             and all(
                 0 <= d["changed"] <= calls and all(0 < n <= d["changed"] for n in d["components"].values())
                 for d in drift.values()
@@ -290,12 +310,13 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 verify or not _valid_observation(name, stats, reports[0][name], last)
             ):
                 raise RuntimeError(f"Incomplete {name} observation on rank {rank}: {stats}")
-            if name == "ordered_segment" and (
+            if name in ("ordered_segment", "draft_suffix") and (
                 not verify
+                or (name == "draft_suffix" and tp != 8)
                 or stats["prefills"] <= (previous[rank][name]["prefills"] if previous else 0)
                 or not _valid_observation(name, stats, reports[0][name], last)
             ):
-                raise RuntimeError(f"Incomplete ordered segment coverage on rank {rank}: {stats}")
+                raise RuntimeError(f"Incomplete {name.replace('_', ' ')} coverage on rank {rank}: {stats}")
             if name == "ri_experts" and (stats["layers"] < 40 or stats["first_checks"] != stats["graphs"]):
                 raise RuntimeError(f"Incomplete expert graph coverage on rank {rank}: {stats}")
             if name == "ri_prompt":
@@ -407,7 +428,7 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
-        if {"segment", "ordered_segment"} & options.keys() and (len(options) != 1 or not verify):
+        if {"segment", "ordered_segment", "draft_suffix"} & options.keys() and (len(options) != 1 or not verify):
             raise ValueError("The segment check must run alone with verification enabled")
         observe = {"segment_drift", "prefill_shapes"}
         if observe & options.keys() and (verify or not options.keys() <= observe):
@@ -429,6 +450,10 @@ class FastWorker:
                     ops[name] = attach(
                         stack, self.model_runner, observe=name == "segment_drift", ordered=name == "ordered_segment"
                     )
+                elif name == "draft_suffix":
+                    from ri_draft_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner)
                 elif name == "prefill_shapes":
                     from ri_prefill_910a import attach
 

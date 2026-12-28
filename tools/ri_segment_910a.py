@@ -161,26 +161,29 @@ def _snapshot(layers):
     return tuple(tuple(x.detach().to("cpu", copy=True) for x in layer) for layer in layers)
 
 
-def _measure(first, other):
+class _InvalidSample(RuntimeError):
+    pass
+
+
+def _measure(first, other, *, labels=_LABELS, start=4):
     changed = {}
     for idx, (a, b) in enumerate(zip(first, other, strict=True)):
-        for name, x, y in zip(_LABELS[: len(a)], a, b, strict=True):
+        for name, x, y in zip(labels[: len(a)], a, b, strict=True):
             if (
                 x.dtype != y.dtype
                 or x.shape != y.shape
                 or not torch.isfinite(x).all()
                 or not torch.isfinite(y).all()
             ):
-                raise RuntimeError(f"Invalid segment sample at layer {idx + 4}: {name}")
+                raise _InvalidSample(f"Invalid segment sample at layer {idx + start}: {name}")
             if not _bitwise_equal(x, y):
-                changed[f"{idx + 4}.{name}"] = (x.float() - y.float()).abs().max().item()
+                changed[f"{idx + start}.{name}"] = (x.float() - y.float()).abs().max().item()
     return changed
 
 
-def _observe(region, replay, expected):
-    # These measurements never participate in an equality verdict. Each
-    # compares the same staged tuple and page copies, without reading or
-    # rewriting live history between replays. Snapshot before reusing buffers.
+def _observe(region, replay, expected, *, measure=_measure):
+    # Compare the same staged inputs, without reading or rewriting live history
+    # between replays. Snapshot before reusing buffers.
     live = _snapshot(expected)
     eager = _snapshot(region.evaluate())
     eager_again = _snapshot(region.evaluate())
@@ -191,12 +194,40 @@ def _observe(region, replay, expected):
     replay()
     again = _snapshot(region.outputs)
     return {
-        "live_eager": _measure(live, eager),
-        "eager_repeat": _measure(eager, eager_again),
-        "eager_ri": _measure(eager, recorded),
-        "ri_repeat": _measure(recorded, again),
-        "live_ri": _measure(live, recorded),
+        "live_eager": measure(live, eager),
+        "eager_repeat": measure(eager, eager_again),
+        "eager_ri": measure(eager, recorded),
+        "ri_repeat": measure(recorded, again),
+        "live_ri": measure(live, recorded),
     }
+
+
+def _accumulate(drift, measurements):
+    for pair, diffs in measurements.items():
+        stats = drift.setdefault(pair, dict(changed=0, components={}, max_abs=0.0))
+        if diffs:
+            stats["changed"] += 1
+            stats["max_abs"] = max(stats["max_abs"], max(diffs.values()))
+            for component in diffs:
+                counts = stats["components"]
+                counts[component] = counts.get(component, 0) + 1
+
+
+def _check_private(region, replay, expected, agree, *, measure=_measure):
+    # The two upstream comparisons never qualify a replacement. Signal bad
+    # samples after all device work so peers stop at the same boundary.
+    try:
+        measurements = _observe(region, replay, expected, measure=measure)
+    except _InvalidSample as exc:
+        measurements = None
+        local = {"invalid": str(exc)}
+    else:
+        checks = ("eager_repeat", "eager_ri", "ri_repeat")
+        local = {k: measurements[k] for k in checks if measurements[k]}
+    errors = agree(local)
+    if errors or local:
+        raise RuntimeError(f"Ordered segment is not repeatable, rows={len(region.inputs[0])}: {errors or local}")
+    return measurements
 
 
 class SegmentCheck:
@@ -271,23 +302,10 @@ class SegmentCheck:
         if replay is None:
             replay = self.stack.enter_context(self.record(region))
         expected = [(*triple, *step[3]) for triple, step in zip((boundary, result), steps, strict=True)]
-        if self.observe or self.ordered:
-            measurements = _observe(region, replay, expected)
-            if self.ordered:
-                # Equality of a separate implementation with itself. Record
-                # upstream-vs-private discrepancies independently below.
-                checks = ("eager_repeat", "eager_ri", "ri_repeat")
-                errors = self.agree({k: measurements[k] for k in checks if measurements[k]})
-                if errors:
-                    raise RuntimeError(f"Ordered segment is not repeatable, rows={n}: {errors}")
-            for pair, diffs in measurements.items():
-                stats = self.drift.setdefault(pair, dict(changed=0, components={}, max_abs=0.0))
-                if diffs:
-                    stats["changed"] += 1
-                    stats["max_abs"] = max(stats["max_abs"], max(diffs.values()))
-                    for component in diffs:
-                        counts = stats["components"]
-                        counts[component] = counts.get(component, 0) + 1
+        if self.ordered:
+            _accumulate(self.drift, _check_private(region, replay, expected, self.agree))
+        elif self.observe:
+            _accumulate(self.drift, _observe(region, replay, expected))
         else:
             region.poison()
             replay()
@@ -349,63 +367,42 @@ def _validate(blocks, tp):
             or hasattr(layer, "_ri_pages_910a")
         ):
             raise ValueError("Unsupported Qwen4 segment GDN layout")
-        mlp = block.mlp
-        owner = mlp.experts
-        routed = owner.routed_experts
-        if (
-            mlp.shared_expert is None
-            or mlp.shared_expert.down_proj.reduce_results
-            or not owner.is_internal_router
-            or owner.moe_config.is_sequence_parallel
-            or owner.moe_config.skip_final_all_reduce
-            or owner.routed_scaling_factor != 1
-            or owner.routed_input_transform is not None
-            or owner.routed_output_transform is not None
-            or routed.router.eplb_state is not None
-            or getattr(routed.router, "capture_fn", None) is not None
-            or routed.use_ep
-            or routed.apply_router_weight_on_input
-            or getattr(routed, "mix_placement", False)
-            or routed.w13_weight.shape != (256, 1024 // tp, 2048)
-            or routed.w2_weight.shape != (256, 2048, 512 // tp)
-            or routed.w13_weight.dtype != torch.float16
-            or routed.w2_weight.dtype != torch.float16
-            or "apply" in vars(routed.quant_method)
-        ):
-            raise ValueError("Expected TP-only Qwen4 FP16 routing without extra hooks")
-        if (
-            not mlp.replicate_shared_expert
-            and owner.ascend_shared_experts.parallel_mode().name != "TENSOR_PARALLEL"
-        ):
-            raise ValueError("Expected TP-sharded shared experts")
+        _validate_mlp(block.mlp, tp)
 
 
-def attach(stack, runner, *, observe=False, ordered=False):
-    from vllm.distributed import get_pp_group, get_tp_group
-    from vllm.forward_context import get_forward_context
-    from vllm_ascend.ascend_config import get_ascend_config
-    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
-    from vllm_ascend.attention import gdn_910a as gdn
-    from vllm_ascend.attention.gdn import _host_gdn_metadata
-    from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
-    from vllm_ascend.models.qwen4_exp import hc_910a
-    from vllm_ascend.ops.fused_moe import moe_910a as moe
-
-    tp, core = get_tp_group(), runner.get_model().model
+def _validate_mlp(mlp, tp):
+    owner = mlp.experts
+    routed = owner.routed_experts
     if (
-        tp.world_size not in (4, 8)
-        or get_pp_group().world_size != 1
-        or len(core.layers) != 40
-        or getattr(core, "aux_hidden_state_layers", ())
-        or getattr(tp.device_communicator, "quantized_ar", None) is not None
-        or get_ascend_config().enable_force_eplb
-        or hc_910a._hook is not None
-        or gdn._fused_ssm is not None
-        or moe._fused_executor is not None
+        mlp.shared_expert is None
+        or mlp.shared_expert.down_proj.reduce_results
+        or not owner.is_internal_router
+        or owner.moe_config.is_sequence_parallel
+        or owner.moe_config.skip_final_all_reduce
+        or owner.routed_scaling_factor != 1
+        or owner.routed_input_transform is not None
+        or owner.routed_output_transform is not None
+        or routed.router.eplb_state is not None
+        or getattr(routed.router, "capture_fn", None) is not None
+        or routed.use_ep
+        or routed.apply_router_weight_on_input
+        or getattr(routed, "mix_placement", False)
+        or routed.w13_weight.shape != (256, 1024 // tp, 2048)
+        or routed.w2_weight.shape != (256, 2048, 512 // tp)
+        or routed.w13_weight.dtype != torch.float16
+        or routed.w2_weight.dtype != torch.float16
+        or "apply" in vars(routed.quant_method)
     ):
-        raise ValueError("Expected the unmodified Qwen4 TP4/TP8 target")
-    blocks = core.layers[4], core.layers[5]
-    _validate(blocks, tp.world_size)
+        raise ValueError("Expected TP-only Qwen4 FP16 routing without extra hooks")
+    if not mlp.replicate_shared_expert and owner.ascend_shared_experts.parallel_mode().name != "TENSOR_PARALLEL":
+        raise ValueError("Expected TP-sharded shared experts")
+
+
+def _domain(stack, tp):
+    from vllm.forward_context import get_forward_context
+    from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+    from vllm_ascend.distributed.device_communicators.pyhccl import PyHcclCommunicator
+
     device = torch.device("npu", torch.npu.current_device())
     comm = PyHcclCommunicator(tp.cpu_group, device, library_path="libhccl.so")
     stack.callback(comm.close)
@@ -426,6 +423,33 @@ def attach(stack, runner, *, observe=False, ordered=False):
         torch.distributed.all_gather_object(gathered, local_errors, group=tp.cpu_group)
         return {rank: err for rank, err in enumerate(gathered) if err}
 
+    return reduce, context, agree
+
+
+def attach(stack, runner, *, observe=False, ordered=False):
+    from vllm.distributed import get_pp_group, get_tp_group
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.attention import gdn_910a as gdn
+    from vllm_ascend.attention.gdn import _host_gdn_metadata
+    from vllm_ascend.models.qwen4_exp import hc_910a
+    from vllm_ascend.ops.fused_moe import moe_910a as moe
+
+    tp, core = get_tp_group(), runner.get_model().model
+    if (
+        tp.world_size not in (4, 8)
+        or get_pp_group().world_size != 1
+        or len(core.layers) != 40
+        or getattr(core, "aux_hidden_state_layers", ())
+        or getattr(tp.device_communicator, "quantized_ar", None) is not None
+        or get_ascend_config().enable_force_eplb
+        or hc_910a._hook is not None
+        or gdn._fused_ssm is not None
+        or moe._fused_executor is not None
+    ):
+        raise ValueError("Expected the unmodified Qwen4 TP4/TP8 target")
+    blocks = core.layers[4], core.layers[5]
+    _validate(blocks, tp.world_size)
+    reduce, context, agree = _domain(stack, tp)
     execute = partial(_block, gdn, moe)
     if ordered:
         if __package__:
