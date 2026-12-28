@@ -393,32 +393,25 @@ class _LiveInt8:
             self.closed = True
 
 
-def attach(stack, runner, expert_library, head_library, verify):
-    """Install W8A8 expert and vocabulary graphs on one explicit TP8 AR target.
-
-    Every graph holds its own static operands. The supplied stack restores
-    only the instance overrides installed here, even after a partial failure.
-    """
+def _attach_model(stack, model, expert_library, head_library, verify, count):
+    """Attach only to this model's processor and distinct local routed experts."""
     from int8_experts_910a import Int8Experts, _check_layer
     from int8_head_910a import Int8Head
     from qwen4_trace import _dispatch_owner
     from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod, FusedExpertsResult
 
     _need_task_queue()
-    if getattr(getattr(runner, "speculator", None), "model", None) is not None:
-        raise ValueError("INT8 model-RI does not support speculative workers")
-    model = runner.get_model()
     blocks = getattr(getattr(model, "model", None), "layers", None)
-    if blocks is None or len(blocks) != 40:
-        raise ValueError("expected 40 target Qwen4 layers")
+    if blocks is None or len(blocks) != count:
+        raise ValueError(f"expected {count} Qwen4 layers")
     layers = [_dispatch_owner(block.mlp) for block in blocks]
-    if any(layer is None for layer in layers) or len({id(layer) for layer in layers}) != 40:
-        raise ValueError("expected 40 distinct target expert dispatch owners")
-    if len({id(layer.quant_method) for layer in layers}) != 40:
-        raise ValueError("expected 40 distinct target expert methods")
+    if any(layer is None for layer in layers) or len({id(layer) for layer in layers}) != count:
+        raise ValueError(f"expected {count} distinct expert dispatch owners")
+    if len({id(layer.quant_method) for layer in layers}) != count:
+        raise ValueError(f"expected {count} distinct expert methods")
     processor, head = getattr(model, "logits_processor", None), getattr(model, "lm_head", None)
     if processor is None or head is None:
-        raise ValueError("target model requires lm_head and logits_processor")
+        raise ValueError("model requires lm_head and logits_processor")
     if not hasattr(processor, "projection_hook"):
         raise ValueError("expected an Ascend logits processor with a projection hook")
     if processor.projection_hook is not None or getattr(head, "projection_hook", None) is not None:
@@ -446,7 +439,9 @@ def attach(stack, runner, expert_library, head_library, verify):
         inner.callback(head_replay.close)
         experts, graphs = [], []
         for layer in layers:
-            op = Int8Experts(layer.w13_weight.detach().cpu(), layer.w2_weight.detach().cpu(), expert_library, device)
+            op = Int8Experts(
+                layer.w13_weight.detach().cpu(), layer.w2_weight.detach().cpu(), expert_library, device
+            )
             experts.append(op)
             graph = ExpertReplay(op, verify)
             inner.callback(graph.close)
@@ -477,3 +472,46 @@ def attach(stack, runner, expert_library, head_library, verify):
     except BaseException:
         inner.close()
         raise
+
+
+def attach(stack, runner, expert_library, head_library, verify):
+    """Install W8A8 experts and vocabulary graphs on a TP8 AR target only."""
+    _need_task_queue()
+    if getattr(runner, "speculator", None) is not None:
+        raise ValueError("Use the paired INT8 path for speculative workers")
+    return _attach_model(stack, runner.get_model(), expert_library, head_library, verify, 40)
+
+
+class _Speculative:
+    def __init__(self, target, draft):
+        self.target, self.draft = target, draft
+
+    def stats(self):
+        stats = self.target.stats()
+        stats.update({f"draft_{k}": v for k, v in self.draft.stats().items()})
+        return stats
+
+
+def attach_mtp(stack, runner, expert_library, head_library, verify):
+    """TP8 Qwen4 k=1: share upstream parameters, never mutable replay buffers.
+
+    Keep vLLM's sampling, draft execution, verification and all-gathers intact.
+    Install on the two logits processors rather than their common LM head.
+    """
+    _need_task_queue()
+    target = runner.get_model()
+    spec = getattr(runner, "speculator", None)
+    draft = getattr(spec, "model", None)
+    if (
+        draft is None
+        or getattr(spec, "num_speculative_steps", None) != 1
+        or getattr(spec, "use_local_argmax_reduction", True)
+        or getattr(draft, "lm_head", None) is not target.lm_head
+        or getattr(draft, "logits_processor", None) is target.logits_processor
+    ):
+        raise ValueError("Expected a k=1 draft with a shared vocabulary and separate logits processors")
+    with ExitStack() as both:
+        live = _attach_model(both, target, expert_library, head_library, verify, 40)
+        proposal = _attach_model(both, draft, expert_library, head_library, verify, 1)
+        stack.enter_context(both.pop_all())
+        return _Speculative(live, proposal)

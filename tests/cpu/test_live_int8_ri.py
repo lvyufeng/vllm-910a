@@ -468,3 +468,57 @@ def test_partial_attach_failure_restores_nothing_and_rejects_bad_workers(rig, mo
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "1")
     with pytest.raises(RuntimeError, match="TASK_QUEUE_ENABLE"):
         _attach(ExitStack(), NS(get_model=lambda: None), tmp_path, False)
+
+
+def _draft(runner):
+    from copy import deepcopy
+
+    target = runner.get_model()
+    layer = deepcopy(target.model.layers[0])
+    draft = NS(model=NS(layers=[layer]), lm_head=target.lm_head, logits_processor=NS(projection_hook=None))
+    runner.speculator = NS(model=draft, num_speculative_steps=1, use_local_argmax_reduction=False)
+    return draft
+
+
+def test_mtp_shared_head_preserves_separate_buffers_and_restores_both(rig, monkeypatch):
+    runner, layers, processor, head, experts, heads = _install(monkeypatch)
+    draft = _draft(runner)
+    owner = draft.model.layers[0].mlp
+    with ExitStack() as stack:
+        live = ri.attach_mtp(stack, runner, "experts.so", "head.so", True)
+        assert len(experts) == 41 and len(heads) == 2
+        assert (
+            head.projection_hook is None and processor.projection_hook is not draft.logits_processor.projection_hook
+        )
+        for i, (layer, proc) in enumerate(((layers[0], processor), (owner, draft.logits_processor)) * 2):
+            x, weights, ids = _case(2, seed=34 + i)
+            value = layer.quant_method.apply(layer, x, weights, ids, None, None).routed_out
+            assert torch.equal(value, _expected(x, ids, weights))
+            logits = proc.projection_hook(head, x[:, :32], None)
+            assert torch.equal(logits[:, :32], x[:, :32].float())
+        a, b = (branch.head_replay.graphs[2][0] for branch in (live.target, live.draft))
+        assert a.x.data_ptr() != b.x.data_ptr() and a.out.data_ptr() != b.out.data_ptr()
+        stats = live.stats()
+        for prefix in ("", "draft_"):
+            assert stats[prefix + "verify_calls"] == stats[prefix + "head_checked"] == 2
+            assert stats[prefix + "graphs"] == stats[prefix + "head_graphs"] == 1
+    assert processor.projection_hook is draft.logits_processor.projection_hook is None
+    assert all("apply" not in vars(layer.quant_method) for layer in [*layers, owner])
+    assert not rig.models
+
+
+def test_draft_install_failure_unwinds_target_immediately(rig, monkeypatch):
+    runner, layers, processor, head, _, _ = _install(monkeypatch, fail_at=40)
+    draft = _draft(runner)
+    with ExitStack() as stack:
+        with pytest.raises(RuntimeError, match="expert construction failed"):
+            ri.attach_mtp(stack, runner, "experts.so", "head.so", True)
+        assert processor.projection_hook is draft.logits_processor.projection_hook is None
+        assert all("apply" not in vars(layer.quant_method) for layer in layers)
+        draft.lm_head = object()
+        with pytest.raises(ValueError, match="shared vocabulary"):
+            ri.attach_mtp(stack, runner, "experts.so", "head.so", True)
+        draft.lm_head = head
+        runner.speculator.use_local_argmax_reduction = True
+        with pytest.raises(ValueError, match="k=1"):
+            ri.attach_mtp(stack, runner, "experts.so", "head.so", True)

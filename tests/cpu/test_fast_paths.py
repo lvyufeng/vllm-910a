@@ -64,8 +64,8 @@ def test_explicit_paths_and_conflicts(tmp_path):
         fast.configuration(args)
 
 
-@pytest.mark.parametrize("change", [dict(mtp=True), dict(max_num_batched_tokens=17), dict(interleave_ids=[0] * 9)])
-def test_reject_spec_and_chunked_prompts(change):
+@pytest.mark.parametrize("change", [dict(max_num_batched_tokens=17), dict(interleave_ids=[0] * 9)])
+def test_reject_chunked_prompts(change):
     args = options("--ri-int8", "moe.so", "head.so")
     vars(args).update(change)
     with pytest.raises(ValueError, match="unchunked"):
@@ -169,3 +169,54 @@ def test_observe_both_paths_but_never_replace_or_qualify():
     for broken in (dict(registered=69), dict(sites=60), dict(shapes={"4": 70}), dict(drift={})):
         data = dict(stats, **broken)
         assert not fast._valid_observation("prefill_shapes", data, data, 0)
+
+
+def test_mtp_requires_both_sets_of_int8_graphs(tmp_path):
+    paths = tuple(str(tmp_path / n) for n in ("moe.so", "head.so"))
+    for name in ("moe.so", "head.so"):
+        (tmp_path / name).touch()
+    args = options("--ri-int8", *paths, "--check-fast")
+    args.mtp = True
+    config = fast.configuration(args)
+    assert config == {"ri_int8_mtp": paths}
+    stats = dict(
+        calls=200,
+        verify_calls=200,
+        layers=40,
+        graphs=80,
+        first_checks=80,
+        head_calls=5,
+        head_checked=5,
+        head_graphs=2,
+        rows=520,
+        head_rows=9,
+        fallbacks=0,
+    )
+    draft = dict(
+        calls=5,
+        verify_calls=5,
+        layers=1,
+        graphs=2,
+        first_checks=2,
+        head_calls=5,
+        head_checked=5,
+        head_graphs=1,
+        rows=13,
+        head_rows=5,
+        fallbacks=0,
+    )
+    stats.update({f"draft_{key}": value for key, value in draft.items()})
+
+    def check(report, prior=None):
+        return fast.validate_reports([(i, {"ri_int8_mtp": report}) for i in range(8)], 8, config, True, prior)
+
+    prior = check(stats)
+    for key, value in [("layers", 0), ("verify_calls", 4), ("fallbacks", 1), ("head_checked", 4), ("graphs", 0)]:
+        with pytest.raises(RuntimeError, match="draft INT8"):
+            check({**stats, "draft_" + key: value})
+    with pytest.raises(RuntimeError, match="draft INT8"):
+        check(
+            dict(stats, calls=400, verify_calls=400, rows=1040, head_calls=10, head_rows=18, head_checked=10), prior
+        )
+    with pytest.raises(ValueError, match="conflicting"):
+        fast.FastWorker().install_fast_910a({**config, "ri_experts": "lib.so"}, True)

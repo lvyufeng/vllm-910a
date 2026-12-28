@@ -37,7 +37,7 @@ def add_options(parser):
         "--ri-int8",
         nargs=2,
         metavar=("EXPERT_DSO", "HEAD_DSO"),
-        help="Replay both target W8A8 experts and vocabulary projection on TP8 AR",
+        help="Replay TP8 W8A8 experts and vocabulary projection for the target and optional k=1 draft",
     )
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
     group.add_argument(
@@ -87,7 +87,7 @@ def configuration(args):
     ):
         raise ValueError("Test 910A acceleration without traces, PD or separate eager INT8 hooks")
     if args.mtp and args.tp_size != 8:
-        raise ValueError("FP16 accelerated MTP requires TP8")
+        raise ValueError("Accelerated MTP requires TP8")
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
         raise ValueError("Set TASK_QUEUE_ENABLE=0 before initializing torch-npu")
     if args.ri_gdn and "gdn" in options:
@@ -113,18 +113,16 @@ def configuration(args):
         options["ri_prompt"] = True
     if args.ri_int8 is not None:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
-        if (
-            args.mtp
-            or args.max_num_batched_tokens > 16
-            or not all(1 <= len(prompt) <= args.max_num_batched_tokens for prompt in prompts)
+        if args.max_num_batched_tokens > 16 or not all(
+            1 <= len(prompt) <= args.max_num_batched_tokens for prompt in prompts
         ):
-            raise ValueError("Use AR with unchunked prompts of 1..16 tokens and a batch budget <=16")
+            raise ValueError("Use unchunked prompts of 1..16 tokens and a batch budget <=16")
         if args.tp_size != 8 or "moe" in options or "ri_experts" in options:
-            raise ValueError("--ri-int8 requires TP8 AR without FP16 expert hooks")
+            raise ValueError("--ri-int8 requires TP8 without FP16 expert hooks")
         expert, head = map(Path, args.ri_int8)
         if any(p.suffix != ".so" or not p.is_file() for p in (expert, head)) or expert.samefile(head):
             raise ValueError("--ri-int8 requires two distinct trusted local .so files (experts, head)")
-        options["ri_int8"] = (str(expert.resolve()), str(head.resolve()))
+        options["ri_int8_mtp" if args.mtp else "ri_int8"] = (str(expert.resolve()), str(head.resolve()))
     if args.ri_qsa:
         options["ri_qsa"] = True
     if args.ri_projection:
@@ -224,6 +222,28 @@ def _valid_observation(name, stats, baseline, last):
     )
 
 
+def _check_int8(stats, previous, verify, rank, *, draft=False):
+    prefix, count = ("draft_", 1) if draft else ("", 40)
+    branch = {k.removeprefix(prefix): v for k, v in stats.items() if k.startswith(prefix)}
+    calls = branch["calls"]
+    if (
+        branch["layers"] != count
+        or branch["fallbacks"]
+        or calls <= previous.get(prefix + "calls", 0)
+        or calls % count
+        or branch["rows"] % count
+        or not calls <= branch["rows"] <= 16 * calls
+        or not count <= branch["graphs"] <= branch["verify_calls"] <= calls
+        or branch["first_checks"] != branch["graphs"]
+        or branch["head_calls"] <= previous.get(prefix + "head_calls", 0)
+        or not 1 <= branch["head_graphs"] <= branch["head_checked"] <= branch["head_calls"]
+        or not branch["head_calls"] <= branch["head_rows"] <= 16 * branch["head_calls"]
+        or (verify and (calls != branch["verify_calls"] or branch["head_calls"] != branch["head_checked"]))
+    ):
+        role = "draft" if draft else "target"
+        raise RuntimeError(f"Incomplete {role} INT8 graph coverage on rank {rank}: {stats}")
+
+
 def validate_reports(replies, tp, options, verify, previous=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -279,24 +299,15 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 or stats != reports[0][name]
             ):
                 raise RuntimeError(f"Incomplete two-block segment coverage on rank {rank}: {stats}")
-            if name == "ri_int8":
-                prior_head = previous[rank][name]["head_calls"] if previous else 0
-                if (
-                    tp != 8
-                    or stats["layers"] != 40
-                    or stats["fallbacks"]
-                    or calls % 40
-                    or stats["rows"] % 40
-                    or not calls <= stats["rows"] <= 16 * calls
-                    or not 40 <= stats["graphs"] <= stats["verify_calls"] <= calls
-                    or stats["first_checks"] != stats["graphs"]
-                    or stats["head_calls"] <= prior_head
-                    or not 1 <= stats["head_graphs"] <= stats["head_checked"] <= stats["head_calls"]
-                    or not stats["head_calls"] <= stats["head_rows"] <= 16 * stats["head_calls"]
-                    or (verify and stats["head_calls"] != stats["head_checked"])
-                    or stats != reports[0][name]
-                ):
-                    raise RuntimeError(f"Incomplete target INT8 graph coverage on rank {rank}: {stats}")
+            if name in ("ri_int8", "ri_int8_mtp"):
+                prior = previous[rank][name] if previous else {}
+                if tp != 8 or stats != reports[0][name]:
+                    raise RuntimeError(f"Inconsistent TP8 INT8 coverage on rank {rank}: {stats}")
+                _check_int8(stats, prior, verify, rank)
+                if name == "ri_int8_mtp":
+                    if "draft_calls" not in stats:
+                        raise RuntimeError(f"Missing INT8 draft coverage on rank {rank}")
+                    _check_int8(stats, prior, verify, rank, draft=True)
             if name == "ri_pages" and (
                 stats["sites"] != 30
                 or not 30 <= stats["graphs"] <= 60
@@ -362,7 +373,11 @@ class FastWorker:
     def install_fast_910a(self, options, verify):
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
-        groups = ({"ri_gdn", "gdn", "ri_pages"}, {"ri_qsa", "tbe_fa"}, {"ri_experts", "moe", "ri_int8"})
+        groups = (
+            {"ri_gdn", "gdn", "ri_pages"},
+            {"ri_qsa", "tbe_fa"},
+            {"ri_experts", "moe", "ri_int8", "ri_int8_mtp"},
+        )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
         if "segment" in options and (len(options) != 1 or not verify):
@@ -401,6 +416,10 @@ class FastWorker:
                     from ri_int8_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, *path, verify)
+                elif name == "ri_int8_mtp":
+                    from ri_int8_910a import attach_mtp
+
+                    ops[name] = attach_mtp(stack, self.model_runner, *path, verify)
                 elif name == "ri_projection":
                     from ri_projection_910a import attach
 
