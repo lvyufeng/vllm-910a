@@ -64,6 +64,11 @@ def add_options(parser):
     group.add_argument(
         "--ri-bridge", action="store_true", help="Join the expert TP sum to the next delayed HC combine and norm"
     )
+    group.add_argument(
+        "--ri-fused-bridge",
+        metavar="DSO",
+        help="Replay the expert TP sum and native HC combine with a v2 HC library",
+    )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
@@ -82,6 +87,10 @@ def configuration(args):
         if "hc" in options or args.tp_size not in (4, 8):
             raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
         options["stream_hc"] = args.stream_hc
+    if args.ri_fused_bridge is not None:
+        if args.ri_bridge:
+            raise ValueError("Choose only one expert/HC bridge")
+        options["ri_fused_bridge"] = args.ri_fused_bridge
     if args.ri_pages is not None:
         if "gdn" in options or args.ri_gdn:
             raise ValueError("--ri-pages cannot be combined with other GDN implementations")
@@ -168,15 +177,19 @@ def configuration(args):
         options["ri_qsa"] = True
     if args.ri_projection:
         options["ri_projection"] = "mtp" if args.mtp else "ar"
-    if args.ri_bridge:
+    if args.ri_bridge or "ri_fused_bridge" in options:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         if (
             {"stream_hc", "hc"} & options.keys()
             or args.tp_size not in (4, 8)
             or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
         ):
-            raise ValueError("--ri-bridge requires TP4/8, unchunked 3..16 row prompts and no other HC hook")
-        options["ri_bridge"] = "mtp" if args.mtp else "ar"
+            raise ValueError("An expert/HC bridge requires TP4/8, unchunked 3..16 row prompts and no other HC hook")
+        mode = "mtp" if args.mtp else "ar"
+        if args.ri_bridge:
+            options["ri_bridge"] = mode
+        else:
+            options["ri_fused_bridge"] = (mode, options["ri_fused_bridge"])
     if args.tbe_fa is not None:
         if not args.tbe_fa or not Path(args.tbe_fa).is_dir():
             raise ValueError("--tbe-fa requires a trusted local build directory")
@@ -352,6 +365,25 @@ def _bridge_coverage(stats, prior, draft, verify):
     return stats["graphs"] == graphs and stats["verify_calls"] == (stats["calls"] if verify else graphs)
 
 
+def _fused_coverage(stats, baseline, prior, verify):
+    # FP16 differences are local observations, not cross-rank counters.
+    errors = {"bridge_fp16_max", "eager_fp16_max"}
+    if any(not math.isfinite(stats.get(k, math.inf)) or stats[k] < 0 for k in errors):
+        return False
+    if stats.keys() != baseline.keys() or any(stats[k] != baseline[k] for k in stats.keys() - errors):
+        return False
+    outside = stats.get("eager_calls", 0)
+    gates = stats.get("eager_gates", 0)
+    return (
+        type(outside) is int
+        and type(gates) is int
+        and prior.get("eager_gates", 0) < gates < outside
+        and outside > prior.get("eager_calls", 0)
+        and stats.get("native_checked") == stats["verify_calls"]
+        and stats.get("eager_checked") == (outside if verify else 0)
+    )
+
+
 def validate_reports(replies, tp, options, verify, previous=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -373,13 +405,16 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
-            if name == "ri_bridge":
-                draft = options[name] == "mtp"
+            if name in ("ri_bridge", "ri_fused_bridge"):
+                native = name == "ri_fused_bridge"
+                draft = (options[name][0] if native else options[name]) == "mtp"
+                prior = previous[rank][name] if previous else {}
                 if (
                     tp not in (4, 8)
                     or (draft and tp != 8)
-                    or stats != reports[0][name]
-                    or not _bridge_coverage(stats, previous[rank][name] if previous else {}, draft, verify)
+                    or not _bridge_coverage(stats, prior, draft, verify)
+                    or (not native and stats != reports[0][name])
+                    or (native and not _fused_coverage(stats, reports[0][name], prior, verify))
                 ):
                     raise RuntimeError(f"Incomplete expert/HC bridge coverage on rank {rank}: {stats}")
             if name == "stream_hc":
@@ -522,7 +557,7 @@ class FastWorker:
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
         groups = (
-            {"hc", "stream_hc", "ri_bridge"},
+            {"hc", "stream_hc", "ri_bridge", "ri_fused_bridge"},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
@@ -584,12 +619,12 @@ class FastWorker:
                     from ri_projection_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
-                elif name == "ri_bridge":
-                    from ri_bridge_910a import attach
-
-                    if path != ("mtp" if self.model_runner.speculator is not None else "ar"):
+                elif name in ("ri_bridge", "ri_fused_bridge"):
+                    mode, *libs = path if name == "ri_fused_bridge" else (path,)
+                    if mode != ("mtp" if self.model_runner.speculator is not None else "ar"):
                         raise ValueError("Expert/HC bridge mode does not match the worker")
-                    ops[name] = attach(stack, self.model_runner, verify)
+                    module = importlib.import_module(name + "_910a")
+                    ops[name] = module.attach(stack, self.model_runner, verify, *libs)
                 elif name in ("ri_qsa", "tbe_fa"):
                     ops[name] = _attach_qsa(stack, self.model_runner.get_model(), verify, options.get("tbe_fa"))
                 elif name == "stream_hc":

@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Eager launcher for the two HyperConnection kernels ported from 910a-qwen.
-// The torch_npu worker owns the device, stream and every GM buffer.  The
-// functions below take an explicit stream and caller-owned buffers so a future
-// model-RI adapter can add per-graph static argument storage without changing
-// the kernel ABI (see native/int8_moe/launch.c for that pattern).
+// The torch_npu worker owns the device, stream and every GM buffer. Eager
+// launches and the persistent expert/HC bridge use the same kernel images.
 #include "../eager.h"
 
 EMBED(hc_combine_norm);
@@ -36,6 +33,27 @@ int hc_combine_norm_run_v2(uint32_t blocks, void *hidden, void *prev_block,
     }
     void *a[] = {hidden, prev_block, prev_inj, scale, combined, xn, params};
     return submit(combine_name, blocks, a, sizeof(a), (rtStream_t)stream);
+}
+
+// One descriptor per recording, owned by the caller until aclmdlRIDestroy.
+// The bridge uses mode 1, four 2048-wide streams and FP32 affine values.
+typedef struct {
+    rtArgsEx_t info;
+    void *args[7];
+} bridge_command_t;
+
+size_t hc_bridge_bytes(void) { return sizeof(bridge_command_t); }
+
+int hc_bridge_record_v2(bridge_command_t *cmd, size_t bytes, uint32_t rows,
+                        void **p, size_t count, void *stream) {
+    if (!ready || (rows != 1 && rows != 2) || !p || count != 7 || !stream) return -1;
+    if (!cmd || bytes != sizeof(*cmd) || (uintptr_t)cmd % _Alignof(bridge_command_t)) return -1;
+    for (size_t k = 0; k < count; ++k) if (!p[k] || (uintptr_t)p[k] % 32) return -1;
+    *cmd = (bridge_command_t){.args = {p[0], p[1], p[2], p[3], p[4], p[5], p[6]}};
+    cmd->info.args = cmd->args;
+    cmd->info.argsSize = sizeof(cmd->args);
+    return rtKernelLaunchWithFlagV2(combine_name, rows * 4, &cmd->info, NULL,
+                                   (rtStream_t)stream, 0, NULL);
 }
 
 // blocks = T * (H / 256); params = int32[4] {T, HC, H, 256}.

@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from contextlib import ExitStack
+from types import SimpleNamespace
 
 import torch
 
@@ -158,12 +160,53 @@ def check_stream(fused, hc, library, device, rows, repeats):
     return dict(calls=calls, shapes=after["stream_shapes"], outputs=len(cases) * 5)
 
 
+@torch.inference_mode()
+def check_bridge(fused, hc, library, device):
+    """Exercise both descriptor lifetimes and changing inputs without a TP group."""
+    if __package__:
+        from .ri_fused_bridge_910a import FusedRegion, runtimes
+        from .ri_decode_910a import _record
+    else:
+        from ri_fused_bridge_910a import FusedRegion, runtimes
+        from ri_decode_910a import _record
+
+    _, oracle = runtimes(fused, library, True)
+    graphs = {}
+    schedule = (1, 2, 2, 1, 2, 1)
+    with ExitStack() as stack:
+        for step, n in enumerate(schedule):
+            case = _to_device(make_case(n, seed=600 + step), device)
+            shard, hidden, injection = case["block"], case["hidden"], case["injection"]
+            if n not in graphs:
+                receiver = SimpleNamespace(
+                    hc_norm=SimpleNamespace(weight=case["weight"]),
+                    config=SimpleNamespace(rms_norm_eps=1e-6),
+                    hc_count=4,
+                )
+                # Substitute a local multiply for HCCL only in this single-card probe.
+                region = FusedRegion(hc, lambda x: x * 2, receiver, shard, oracle=oracle)
+                region.stage(receiver, shard, hidden, injection)
+                replay = stack.enter_context(_record(region))
+                graphs[n] = region, receiver, replay
+            else:
+                region, receiver, replay = graphs[n]
+                region.stage(receiver, shard, hidden, injection)
+            region.checked(
+                replay, lambda x, *_: x.mul_(2), lambda errors: errors, shard, None, False, hidden, injection
+            )
+    stats = oracle.stats()
+    if stats["calls"] != len(schedule) or stats["verify_calls"] != len(schedule) or stats["fallbacks"]:
+        raise RuntimeError("Incomplete native HC bridge checks")
+    return dict(graphs=len(graphs), checks=len(schedule), rows=sum(schedule), max_abs=stats["max_abs_error"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, help="Locally built, trusted lib910a_hc.so")
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 2, 5, 8, 16, 64, 128])
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--check-stream", action="store_true", help="Also compare chained single-stream launches")
+    parser.add_argument("--check-bridge", action="store_true", help="Check one- and two-row recorded HC kernels")
     args = parser.parse_args(argv)
     if any(not 1 <= n <= 128 for n in args.rows) or not 1 <= args.repeats <= 32:
         parser.error("require rows in [1, 128] and repeats in [1, 32]")
@@ -192,6 +235,9 @@ def main(argv=None):
     if args.check_stream:
         report = check_stream(fused, hc, args.library, device, args.rows, args.repeats)
         print("HC_STREAM_OK", json.dumps(report, allow_nan=False), flush=True)
+    if args.check_bridge:
+        report = check_bridge(fused, hc, args.library, device)
+        print("HC_BRIDGE_OK", json.dumps(report, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

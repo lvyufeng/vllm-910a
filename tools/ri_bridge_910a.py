@@ -61,24 +61,33 @@ class _Region(_StreamBound):
         combined.copy_(pair[0])
         normalized.copy_(pair[1])
 
+    def reference(self, hidden, ref, injection):
+        return self.hc._hc_combine_norm(hidden, ref, injection, self.weight, *self.layout[1:])
+
     def checked(self, replay, original, agree, states, trunc_size, reduced, hidden, injection):
         # The actual Ascend runner mutates its input. Never pass the caller's
         # storage to the oracle or publish before all ranks finish comparison.
         ref = original(states.clone(), trunc_size, reduced)
-        pair = self.hc._hc_combine_norm(hidden, ref, injection, self.weight, *self.layout[1:])
         for dst in self.outputs:
             dst.fill_(float("nan"))
         replay()
         errors = []
-        for label, got, want in zip(("sum", "residual", "norm"), self.outputs, (ref, *pair), strict=True):
-            if not torch.isfinite(want.detach().cpu()).all() or not _bitwise_equal(got, want):
-                errors.append(label)
+        # Submit both collectives before a local HC verification can fail.
+        try:
+            pair = self.reference(hidden, ref, injection)
+            for label, got, want in zip(("sum", "residual", "norm"), self.outputs, (ref, *pair), strict=True):
+                if not torch.isfinite(want.detach().cpu()).all() or not _bitwise_equal(got, want):
+                    errors.append(label)
+        except RuntimeError as exc:
+            errors.append(f"reference: {exc}")
         failed = agree(errors)
         if failed or errors:
             raise RuntimeError(f"Expert/HC bridge differs from the original path: {failed or errors}")
 
 
 class Bridge:
+    region_type = _Region
+
     def __init__(self, hc, links, verify, reduce, context, agree, *, record=_record):
         self.hc, self.links, self.verify = hc, links, verify
         self.reduce, self.context, self.agree, self.record = reduce, context, agree, record
@@ -156,7 +165,7 @@ class Bridge:
         key = index, n
         first = key not in self.graphs
         if first:
-            region = _Region(self.hc, self.reduce, receiver, states)
+            region = self.region_type(self.hc, self.reduce, receiver, states)
         else:
             region, replay = self.graphs[key]
         region.stage(receiver, states, hidden, injection)
@@ -270,7 +279,7 @@ def _links(model, *, draft=False):
         yield Link(block.mlp_hyper_connection, mlp.experts, mixer, draft)
 
 
-def attach(stack, runner, verify):
+def attach(stack, runner, verify, *, factory=Bridge):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm.model_executor.layers.fused_moe.router.zero_expert_router import ZeroExpertRouter
     from vllm_ascend.models.qwen4_exp import hc_910a
@@ -291,6 +300,6 @@ def attach(stack, runner, verify):
         for link in links
     ):
         raise ValueError("Expected the standard TP sum without a zero expert")
-    op = Bridge(hc_910a, links, verify, *segment._domain(stack, tp))
+    op = factory(hc_910a, links, verify, *segment._domain(stack, tp))
     op.install(stack)
     return op
