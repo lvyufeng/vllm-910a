@@ -9,8 +9,10 @@ import torch
 
 if __package__:
     from .probe_graph_910a import _Acl, _bitwise_equal, _record_experts, _setup_experts_lib, model_ri
+    from .ri_decode_910a import _record, _StreamBound
 else:
     from probe_graph_910a import _Acl, _bitwise_equal, _record_experts, _setup_experts_lib, model_ri
+    from ri_decode_910a import _record, _StreamBound
 
 
 def _need_task_queue():
@@ -150,6 +152,113 @@ class HeadReplay:
             self.graphs.clear()
 
 
+class _RouteRegion(_StreamBound):
+    """Check the exact buffers later consumed by native expert kernels."""
+
+    def __init__(self, ids):
+        self.device = ids.device
+        self.ids = ids.new_empty(ids.shape)
+        self.raw = ids.new_empty(ids.shape, dtype=torch.float32)
+        self.weights = ids.new_empty(ids.shape, dtype=torch.float16)
+        self.valid = ids.new_zeros((), dtype=torch.float32)
+        self.layout = tuple((t, t.data_ptr(), t.shape, t.dtype) for t in self.buffers())
+        if self.device.type == "npu":
+            import torch_npu
+
+            if any(
+                t.data_ptr() % 32 or torch_npu.get_npu_format(t) not in (0, 2) for t in (self.ids, self.weights)
+            ):
+                raise ValueError("Expected aligned dense INT8 route buffers")
+
+    def buffers(self):
+        return self.ids, self.raw, self.weights, self.valid
+
+    def stage(self, ids, weights):
+        self.bind_stream()
+        for t, (saved, ptr, shape, dtype) in zip(self.buffers(), self.layout, strict=True):
+            if (
+                t is not saved
+                or t.data_ptr() != ptr
+                or t.shape != shape
+                or t.dtype != dtype
+                or not t.is_contiguous()
+            ):
+                raise RuntimeError("INT8 routing storage changed after recording")
+        self.ids.copy_(ids)
+        self.raw.copy_(weights)
+
+    def compute(self):
+        self.weights.copy_(self.raw)
+        # 65520 rounds to infinity in binary16. Guard the source as well in
+        # case the device conversion saturates to the largest finite value.
+        good = (self.ids >= 0) & (self.ids < 256) & (self.raw.abs() < 65520.0) & torch.isfinite(self.weights)
+        self.valid.copy_(good.float().sum())
+
+
+class DeviceRoutes:
+    """One guard per shape, shared across layers of one model on one stream.
+
+    Keep this graph separate: a passing verdict must reach the host before
+    any expert kernel can dereference a route-dependent address.
+    """
+
+    def __init__(self, device, *, record=None):
+        _need_task_queue()
+        self.device, self.record = device, record or _record
+        self.graphs = {}
+        self.stack = ExitStack()
+        self.calls = self.rows = self.audits = 0
+        self.closed = False
+
+    def stage(self, ids, weights, check):
+        _need_task_queue()
+        if self.closed:
+            raise RuntimeError("Closed INT8 route validation")
+        # Reject int64 rather than narrow: even a large ID could wrap to 0.
+        if (
+            ids.dtype != torch.int32
+            or ids.ndim != 2
+            or ids.shape[1] != 8
+            or not 1 <= len(ids) <= 16
+            or weights.shape != ids.shape
+            or weights.dtype not in (torch.float32, torch.float16)
+            or ids.device != self.device
+            or weights.device != self.device
+        ):
+            raise ValueError("Device routes require [1..16,8] int32 IDs and FP16/FP32 weights")
+        n = len(ids)
+        if n not in self.graphs:
+            region = _RouteRegion(ids)
+            region.stage(ids, weights)
+            replay = self.stack.enter_context(self.record(region))
+            self.graphs[n] = region, replay
+        else:
+            region, replay = self.graphs[n]
+            region.stage(ids, weights)
+        # A skipped replay must not reuse a previous passing verdict.
+        region.valid.zero_()
+        replay()
+        if region.valid.item() != ids.numel():
+            raise ValueError("Invalid INT8 device route: out-of-range ID or non-finite FP16 weight")
+        if check:
+            if not _bitwise_equal(region.ids, ids) or not _bitwise_equal(region.weights, weights.half()):
+                raise RuntimeError("Staged INT8 routes differ from the upstream tensors")
+            self.audits += 1
+        self.calls += 1
+        self.rows += n
+        return region.ids, region.weights
+
+    def stats(self):
+        return dict(
+            route_checks=self.calls, route_rows=self.rows, route_audits=self.audits, route_graphs=len(self.graphs)
+        )
+
+    def close(self):
+        self.closed = True
+        self.stack.close()
+        self.graphs.clear()
+
+
 class _ExpertGraph:
     def __init__(self, op, n, tensors, scratch, packed, params):
         self.op, self.n = op, n
@@ -192,10 +301,11 @@ class ExpertReplay:
 
     MAX_ROWS = 16
 
-    def __init__(self, op, verify=False, *, record=None):
+    def __init__(self, op, verify=False, *, record=None, routes=None):
         _need_task_queue()
         self.op = op
         self.stream = op.stream
+        self.routes = routes
         self.verify = verify
         self.record = record or self._record
         self.stack = ExitStack()
@@ -220,7 +330,7 @@ class ExpertReplay:
         with model_ri(_Acl(), submit, op.stream, sync_each=False) as execute:
             yield execute
 
-    def _validate(self, x, topk_weights, topk_ids):
+    def _validate(self, x, topk_weights, topk_ids, check):
         op = self.op
         if x.ndim != 2 or x.shape[1] != 2048 or x.dtype != torch.float16 or x.device != op.device:
             raise ValueError("Expected [T,2048] FP16 activations on the INT8 expert device")
@@ -233,33 +343,40 @@ class ExpertReplay:
             raise ValueError("Expected integer expert IDs and FP16/FP32 routing weights")
         if topk_weights.device != op.device or topk_ids.device != op.device:
             raise ValueError("all expert inputs must be on the same device")
+        if self.routes is not None:
+            return self.routes.stage(topk_ids, topk_weights, check)
         host_ids = topk_ids.detach().cpu()
         if ((host_ids < 0) | (host_ids >= 256)).any():
             raise ValueError("expert ID outside [0, 256)")
         if not torch.isfinite(topk_weights.detach().cpu().half()).all():
             raise ValueError("non-finite FP16 routing weights")
-        return host_ids.to(torch.int32)
+        return host_ids.to(torch.int32).to(op.device), None
 
     def __call__(self, x, topk_weights, topk_ids):
         op = self.op
         if self.closed or os.environ.get("TASK_QUEUE_ENABLE") != "0":
             raise RuntimeError("Inactive INT8 expert replay or invalid task queue")
         _check_stream(op, self.stream)
-        ids = self._validate(x, topk_weights, topk_ids).to(op.device)
-        n = len(x)
+        n = len(x) if x.ndim else 0
         if not 1 <= n <= self.MAX_ROWS:
             raise ValueError(f"INT8 expert replay supports 1..{self.MAX_ROWS} rows")
         first = n not in self.graphs
+        ids, weights = self._validate(x, topk_weights, topk_ids, first or self.verify)
         try:
             if not first:
                 graph = self.graphs[n]
                 graph.check_storage()
+                if self.routes is not None and (graph.ids is not ids or graph.weights is not weights):
+                    raise RuntimeError("INT8 route buffers no longer match the expert graph")
             if first or self.verify:
                 reference = op(x, topk_weights, topk_ids)
             if first:
                 x_static = x.contiguous().clone()
-                ids_static = torch.zeros((n, 8), device=op.device, dtype=torch.int32)
-                weights_static = torch.zeros((n, 8), device=op.device, dtype=torch.float16)
+                if self.routes is None:
+                    ids_static = torch.zeros((n, 8), device=op.device, dtype=torch.int32)
+                    weights_static = torch.zeros((n, 8), device=op.device, dtype=torch.float16)
+                else:
+                    ids_static, weights_static = ids, weights
                 out = torch.empty_like(x_static)
                 packed = tuple(op.packed)
                 scratch = (op.xz, op.sx, op.act, op.az, op.sa)
@@ -268,8 +385,9 @@ class ExpertReplay:
                 graph = _ExpertGraph(op, n, tensors, scratch, packed, params)
                 graph.replay = self.stack.enter_context(self.record(graph))
             graph.x.copy_(x)
-            graph.ids.copy_(ids)
-            graph.weights.copy_(topk_weights.to(torch.float16))
+            if self.routes is None:
+                graph.ids.copy_(ids)
+                graph.weights.copy_(topk_weights.to(torch.float16))
             for tensor in graph.scratch:
                 tensor.zero_()
             graph.out.fill_(-1024)
@@ -382,6 +500,11 @@ class _LiveInt8:
             head_rows=self.head_replay.rows,
             fallbacks=sum(item["fallbacks"] for item in stats) + self.head_replay.fallbacks,
         )
+        routes = self.graphs[0].routes
+        if routes is not None:
+            if any(g.routes is not routes for g in self.graphs):
+                raise RuntimeError("Inconsistent INT8 route ownership")
+            result.update(routes.stats())
         return {key: int(value) for key, value in result.items()}
 
     def close(self):
@@ -393,7 +516,7 @@ class _LiveInt8:
             self.closed = True
 
 
-def _attach_model(stack, model, expert_library, head_library, verify, count):
+def _attach_model(stack, model, expert_library, head_library, verify, count, device_routes=False):
     """Attach only to this model's processor and distinct local routed experts."""
     from int8_experts_910a import Int8Experts, _check_layer
     from int8_head_910a import Int8Head
@@ -437,13 +560,17 @@ def _attach_model(stack, model, expert_library, head_library, verify, count):
         head_op = Int8Head(weight.cpu(), head_library, device)
         head_replay = HeadReplay(head_op, verify)
         inner.callback(head_replay.close)
+        routes = DeviceRoutes(head_op.device) if device_routes else None
+        if routes is not None:
+            # Unwind expert readers before releasing their shared operands.
+            inner.callback(routes.close)
         experts, graphs = [], []
         for layer in layers:
             op = Int8Experts(
                 layer.w13_weight.detach().cpu(), layer.w2_weight.detach().cpu(), expert_library, device
             )
             experts.append(op)
-            graph = ExpertReplay(op, verify)
+            graph = ExpertReplay(op, verify, routes=routes)
             inner.callback(graph.close)
             graphs.append(graph)
         original_hook = processor.projection_hook
@@ -474,12 +601,12 @@ def _attach_model(stack, model, expert_library, head_library, verify, count):
         raise
 
 
-def attach(stack, runner, expert_library, head_library, verify):
+def attach(stack, runner, expert_library, head_library, verify, *, device_routes=False):
     """Install W8A8 experts and vocabulary graphs on a TP8 AR target only."""
     _need_task_queue()
     if getattr(runner, "speculator", None) is not None:
         raise ValueError("Use the paired INT8 path for speculative workers")
-    return _attach_model(stack, runner.get_model(), expert_library, head_library, verify, 40)
+    return _attach_model(stack, runner.get_model(), expert_library, head_library, verify, 40, device_routes)
 
 
 class _Speculative:
@@ -492,7 +619,7 @@ class _Speculative:
         return stats
 
 
-def attach_mtp(stack, runner, expert_library, head_library, verify):
+def attach_mtp(stack, runner, expert_library, head_library, verify, *, device_routes=False):
     """TP8 Qwen4 k=1: share upstream parameters, never mutable replay buffers.
 
     Keep vLLM's sampling, draft execution, verification and all-gathers intact.
@@ -511,7 +638,7 @@ def attach_mtp(stack, runner, expert_library, head_library, verify):
     ):
         raise ValueError("Expected a k=1 draft with a shared vocabulary and separate logits processors")
     with ExitStack() as both:
-        live = _attach_model(both, target, expert_library, head_library, verify, 40)
-        proposal = _attach_model(both, draft, expert_library, head_library, verify, 1)
+        live = _attach_model(both, target, expert_library, head_library, verify, 40, device_routes)
+        proposal = _attach_model(both, draft, expert_library, head_library, verify, 1, device_routes)
         stack.enter_context(both.pop_all())
         return _Speculative(live, proposal)

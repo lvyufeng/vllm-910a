@@ -522,3 +522,125 @@ def test_draft_install_failure_unwinds_target_immediately(rig, monkeypatch):
         runner.speculator.use_local_argmax_reduction = True
         with pytest.raises(ValueError, match="k=1"):
             ri.attach_mtp(stack, runner, "experts.so", "head.so", True)
+
+
+@contextmanager
+def _record_guard(region):
+    region.compute()
+    yield region.compute
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_device_routes_share_only_same_model_and_shape(rig, monkeypatch, verify):
+    monkeypatch.setattr(ri, "_record", _record_guard)
+    runner, layers, processor, head, experts, heads = _install(monkeypatch)
+    draft = _draft(runner)
+    with ExitStack() as stack:
+        live = ri.attach_mtp(stack, runner, "experts.so", "head.so", verify, device_routes=True)
+        readers = live.target.graphs
+        target = readers[0].routes
+        proposal = live.draft.graphs[0].routes
+        assert all(g.routes is target for g in readers) and target is not proposal
+        saved = []
+        for j, n in enumerate((1, 2, 5, 2, 1)):
+            for i, layer in enumerate([*layers, draft.model.layers[0].mlp]):
+                x, w, ids = _case(n, 100 * j + i)
+                # Include a strided slice and non-representable FP32 weights.
+                w = torch.stack((w.float() + 0.000124, w.float()), -1)[..., 0]
+                ids = torch.stack((ids, ids + 256), -1)[..., 0]
+                result = layer.quant_method.apply(layer, x, w, ids, None, None).routed_out
+                reader = layer.quant_method.apply.graph
+                bank = target if i < 40 else proposal
+                region, _ = bank.graphs[n]
+                assert reader.graphs[n].ids is region.ids and reader.graphs[n].weights is region.weights
+                assert region.ids.is_contiguous() and region.weights.is_contiguous()
+                saved.append((result, _expected(x, ids, w.half())))
+        assert all(ri._bitwise_equal(result, want) for result, want in saved)
+        assert target.graphs[2][0].ids.data_ptr() != proposal.graphs[2][0].ids.data_ptr()
+        stats = live.stats()
+        for p, count in (("", 40), ("draft_", 1)):
+            assert stats[p + "route_graphs"] == 3
+            assert stats[p + "route_rows"] == count * 11
+            assert stats[p + "route_checks"] == count * 5
+            assert stats[p + "route_audits"] == stats[p + "verify_calls"] == count * (5 if verify else 3)
+    assert target.closed and proposal.closed and not target.graphs and not proposal.graphs
+    assert not rig.models and not rig.stream_sims
+    assert processor.projection_hook is draft.logits_processor.projection_hook is None
+
+
+@pytest.mark.parametrize("invalid", [-1, 256, 2**31 - 1, 2**32, -65520.0, 65520.0, float("nan"), float("inf")])
+def test_bad_routes_never_enter_eager_or_raw_experts(rig, invalid):
+    op = FakeExperts()
+    with ExitStack() as stack:
+        guard = ri.DeviceRoutes(op.device, record=_record_guard)
+        stack.callback(guard.close)
+        graph = ri.ExpertReplay(op, routes=guard)
+        stack.callback(graph.close)
+        x, w, ids = _case(2)
+        w = w.float()
+        bad_ids = ids.long() if invalid == 2**32 else ids.clone()
+        bad_w = w.clone()
+        (bad_ids if isinstance(invalid, int) else bad_w)[-1, 7] = invalid
+        for _ in range(2):
+            before = op.calls, graph.calls, guard.calls, list(rig.calls)
+            with pytest.raises(ValueError, match="[Dd]evice route"):
+                graph(x, bad_w, bad_ids)
+            assert (op.calls, graph.calls, guard.calls, rig.calls) == before
+            assert ri._bitwise_equal(graph(x, w, ids), _expected(x, ids, w.half()))
+        assert graph.checked == guard.audits == op.calls == 1
+
+
+@pytest.mark.parametrize("name", ["raw", "ids", "weights", "valid"])
+def test_guard_rejects_rebound_or_stale_buffers(rig, name):
+    _, w, ids = _case(2)
+    with ExitStack() as stack:
+        guard = ri.DeviceRoutes(ids.device, record=_record_guard)
+        stack.callback(guard.close)
+        guard.stage(ids, w, True)
+        region, _ = guard.graphs[2]
+        guard.graphs[2] = region, lambda: None
+        with pytest.raises(ValueError, match="Invalid INT8 device route"):
+            guard.stage(ids, w, False)
+        assert guard.calls == 1
+        t = getattr(region, name)
+        t.data = t.clone()
+        with pytest.raises(RuntimeError, match="storage changed"):
+            guard.stage(ids, w, False)
+    with pytest.raises(RuntimeError, match="Closed"):
+        guard.stage(ids, w, True)
+
+
+def test_fast_reuse_only_reads_a_scalar_before_expert_launch(rig, monkeypatch):
+    op = FakeExperts()
+    with ExitStack() as stack:
+        guard = ri.DeviceRoutes(op.device, record=_record_guard)
+        stack.callback(guard.close)
+        graph = ri.ExpertReplay(op, routes=guard)
+        stack.callback(graph.close)
+        graph(*_case(2))
+        x, w, ids = _case(2, seed=222)
+        orig = torch.Tensor.item
+        calls = []
+
+        def item(t):
+            calls.append(t.shape)
+            return orig(t)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "cpu", lambda _: pytest.fail("unexpected tensor readback"))
+            patch.setattr(torch.Tensor, "item", item)
+            actual = graph(x, w, ids)
+        assert calls == [torch.Size([])]
+        assert ri._bitwise_equal(actual, _expected(x, ids, w))
+        assert guard.calls == 2 and guard.audits == 1
+
+
+def test_route_probe_covers_invalid_guards_and_buffer_reuse(rig, monkeypatch):
+    from tools.probe_ri_int8_910a import check_routes
+
+    monkeypatch.setattr(ri, "_record", _record_guard)
+    op = FakeExperts()
+    assert check_routes(op) == dict(
+        route_checks=30, route_rows=162, route_graphs=5, route_audits=30, rejected=30, expert_checks=30
+    )
+    assert op.calls == 30 and not rig.models

@@ -12,16 +12,70 @@ import torch
 if __package__:
     from . import probe_int8_head as vocab, probe_int8_moe as experts
     from .probe_graph_910a import VerifiedExpertReplay, _bitwise_equal, _cases
-    from .ri_int8_910a import HeadReplay
+    from .ri_int8_910a import DeviceRoutes, ExpertReplay, HeadReplay
 else:
     import probe_int8_head as vocab
     import probe_int8_moe as experts
     from probe_graph_910a import VerifiedExpertReplay, _bitwise_equal, _cases
-    from ri_int8_910a import HeadReplay
+    from ri_int8_910a import DeviceRoutes, ExpertReplay, HeadReplay
+
+
+def check_routes(op):
+    """Only give invalid inputs to the route guard, never to a raw kernel."""
+    with ExitStack() as stack:
+        guard = DeviceRoutes(op.device)
+        stack.callback(guard.close)
+        graph = ExpertReplay(op, verify=True, routes=guard)
+        stack.callback(graph.close)
+        rejected = 0
+        for n in (1, 2, 3, 5, 16):
+            outputs = []
+            for j, (x, ids, weights) in enumerate(_cases(n)):
+                if j % 2:
+                    weights = weights.float()
+                outputs.append(graph(x.to(op.device), weights.to(op.device), ids.to(op.device)).cpu())
+            if not _bitwise_equal(outputs[0], outputs[-1]) or any(
+                _bitwise_equal(a, b) for a, b in zip(outputs, outputs[1:])
+            ):
+                raise RuntimeError("Expert replay did not follow changing device routes")
+            before = guard.stats()
+            for field, value in (
+                ("id", -1),
+                ("id", 256),
+                ("weight", float("nan")),
+                ("weight", float("inf")),
+                ("weight", -65520.0),
+                ("weight", 65536.0),
+            ):
+                bad_ids, bad_weights = ids.clone(), weights.float().clone()
+                (bad_ids if field == "id" else bad_weights)[-1, -1] = value
+                try:
+                    guard.stage(bad_ids.to(op.device), bad_weights.to(op.device), False)
+                except ValueError as exc:
+                    if "Invalid INT8 device route" not in str(exc):
+                        raise
+                    rejected += 1
+                else:
+                    raise RuntimeError(f"Accepted an invalid route: {field} rows={n}")
+            if before != guard.stats():
+                raise RuntimeError("Rejected inputs were counted as successful checks")
+            # Reuse the same buffers after a failed verdict.
+            restored = graph(x.to(op.device), weights.to(op.device), ids.to(op.device))
+            if not _bitwise_equal(restored, outputs[0]):
+                raise RuntimeError("A rejected route leaked into the next valid replay")
+        stats = guard.stats()
+        if (
+            stats != dict(route_checks=30, route_rows=162, route_graphs=5, route_audits=30)
+            or graph.checked != graph.calls
+            or graph.calls != 30
+            or rejected != 30
+        ):
+            raise RuntimeError(f"Incomplete device route controls: {stats}")
+        return dict(**stats, rejected=rejected, expert_checks=graph.checked)
 
 
 @torch.inference_mode()
-def verify(model, head_lib, expert_lib, tp, device):
+def verify(model, head_lib, expert_lib, tp, device, *, device_routes=False):
     w13, w2 = experts.load_shard(model, 0, tp, 0)
     op = experts.Int8Experts(w13, w2, expert_lib, device)
     del w13, w2
@@ -60,7 +114,10 @@ def verify(model, head_lib, expert_lib, tp, device):
             or not ms["route_changes"]
         ):
             raise RuntimeError(f"Incomplete INT8 controls: {hs}, {ms}")
-        return dict(tp=tp, rank=0, layer=0, expert=ms, head=hs)
+        result = dict(tp=tp, rank=0, layer=0, expert=ms, head=hs)
+    if device_routes:
+        result["device_routes"] = check_routes(op)
+    return result
 
 
 def main():
@@ -68,6 +125,11 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--int8-head", type=Path, required=True)
     parser.add_argument("--int8-moe", type=Path, required=True)
+    parser.add_argument(
+        "--check-device-routes",
+        action="store_true",
+        help="Also test guarded device routes and invalid input rejection",
+    )
     args = parser.parse_args()
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
         parser.error("Set TASK_QUEUE_ENABLE=0 before starting the probe")
@@ -80,7 +142,14 @@ def main():
         parser.error("select one allocated Ascend 910A")
     torch.npu.set_device(0)
     for tp in (8, 4):
-        result = verify(args.model, args.int8_head, args.int8_moe, tp, torch.device("npu:0"))
+        result = verify(
+            args.model,
+            args.int8_head,
+            args.int8_moe,
+            tp,
+            torch.device("npu:0"),
+            device_routes=args.check_device_routes,
+        )
         print("RI_INT8_OK", json.dumps(result, allow_nan=False), flush=True)
 
 

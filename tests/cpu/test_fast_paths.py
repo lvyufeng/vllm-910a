@@ -273,3 +273,65 @@ def test_mtp_requires_both_sets_of_int8_graphs(tmp_path):
         )
     with pytest.raises(ValueError, match="conflicting"):
         fast.FastWorker().install_fast_910a({**config, "ri_experts": "lib.so"}, True)
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_device_route_config_worker_and_reports(tmp_path, monkeypatch, draft):
+    flag = "--ri-device-routes"
+    with pytest.raises(ValueError, match="requires --ri-int8"):
+        fast.configuration(options(flag))
+    files = tuple(tmp_path / n for n in ("experts.so", "head.so"))
+    for path in files:
+        path.touch()
+    args = options("--ri-int8", *map(str, files), flag)
+    args.mtp = draft
+    config = fast.configuration(args)
+    name = "ri_int8_mtp_routes" if draft else "ri_int8_routes"
+    assert config == {name: tuple(map(str, files))}
+    worker = fast.FastWorker()
+    worker.model_runner, worker.rank = object(), 0
+    for other in ("ri_int8", "ri_int8_mtp", "ri_experts", "moe"):
+        with pytest.raises(ValueError, match="conflicting"):
+            worker.install_fast_910a({**config, other: True}, False)
+    received = []
+
+    def install(stack, owner, expert, head, verify, *, device_routes):
+        received.append((owner, expert, head, verify, device_routes))
+        return NS(stats=lambda: {})
+
+    module = NS(**{"attach_mtp" if draft else "attach": install})
+    monkeypatch.setitem(sys.modules, "ri_int8_910a", module)
+    monkeypatch.setitem(sys.modules, "torch_npu", NS(npu=NS(get_soc_version=lambda: 102)))
+    worker.install_fast_910a(config, False)
+    worker.release_fast_910a()
+    assert received == [(worker.model_runner, *map(str, files), False, True)]
+    stats = {}
+    for prefix, count in (("", 40), ("draft_", 1)):
+        if prefix and not draft:
+            continue
+        values = dict(
+            calls=6 * count,
+            verify_calls=2 * count,
+            rows=15 * count,
+            graphs=2 * count,
+            layers=count,
+            first_checks=2 * count,
+            fallbacks=0,
+            head_calls=5,
+            head_rows=10,
+            head_checked=1,
+            head_graphs=1,
+            route_graphs=2,
+            route_checks=6 * count,
+            route_rows=15 * count,
+            route_audits=2 * count,
+        )
+        stats.update({prefix + k: v for k, v in values.items()})
+
+    def check(s):
+        return fast.validate_reports([(rank, {name: s}) for rank in range(8)], 8, config, False)
+
+    check(stats)
+    for key in (k for k in stats if "route_" in k):
+        with pytest.raises(RuntimeError, match="route checks"):
+            check(dict(stats, **{key: stats[key] - 1}))

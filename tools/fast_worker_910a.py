@@ -8,6 +8,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 
 
+_INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes"}
 _LIBRARIES = {
     "hc": "vllm_ascend.models.qwen4_exp.fused_hc_910a",
     "gdn": "vllm_ascend.attention.fused_gdn_910a",
@@ -62,6 +63,11 @@ def add_options(parser):
         metavar=("EXPERT_DSO", "HEAD_DSO"),
         help="Replay TP8 W8A8 experts and vocabulary projection for the target and optional k=1 draft",
     )
+    group.add_argument(
+        "--ri-device-routes",
+        action="store_true",
+        help="With --ri-int8, validate device-resident int32 expert IDs and weights before each launch",
+    )
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
     group.add_argument(
         "--ri-projection", action="store_true", help="Record attention output GEMM with a private HCCL sum"
@@ -88,6 +94,8 @@ def configuration(args):
     from pathlib import Path
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
+    if args.ri_device_routes and args.ri_int8 is None:
+        raise ValueError("--ri-device-routes requires --ri-int8")
     if args.stream_hc is not None:
         if "hc" in options or args.tp_size not in (4, 8):
             raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
@@ -178,7 +186,8 @@ def configuration(args):
         expert, head = map(Path, args.ri_int8)
         if any(p.suffix != ".so" or not p.is_file() for p in (expert, head)) or expert.samefile(head):
             raise ValueError("--ri-int8 requires two distinct trusted local .so files (experts, head)")
-        options["ri_int8_mtp" if args.mtp else "ri_int8"] = (str(expert.resolve()), str(head.resolve()))
+        key = "ri_int8_mtp" if args.mtp else "ri_int8"
+        options[key + ("_routes" if args.ri_device_routes else "")] = (str(expert.resolve()), str(head.resolve()))
     if args.ri_qsa:
         options["ri_qsa"] = True
     if args.ri_projection:
@@ -330,7 +339,7 @@ def _valid_observation(name, stats, baseline, last):
     )
 
 
-def _check_int8(stats, previous, verify, rank, *, draft=False):
+def _check_int8(stats, previous, verify, rank, *, draft=False, routes=False):
     prefix, count = ("draft_", 1) if draft else ("", 40)
     branch = {k.removeprefix(prefix): v for k, v in stats.items() if k.startswith(prefix)}
     calls = branch["calls"]
@@ -350,6 +359,14 @@ def _check_int8(stats, previous, verify, rank, *, draft=False):
     ):
         role = "draft" if draft else "target"
         raise RuntimeError(f"Incomplete {role} INT8 graph coverage on rank {rank}: {stats}")
+    if routes and (
+        branch.get("route_checks") != calls
+        or branch.get("route_rows") != branch["rows"]
+        or branch.get("route_audits") != branch["verify_calls"]
+        or branch.get("route_graphs", 0) * count != branch["graphs"]
+        or not 1 <= branch["route_graphs"] <= 16
+    ):
+        raise RuntimeError(f"Incomplete {prefix}INT8 route checks on rank {rank}: {stats}")
 
 
 def _bridge_coverage(stats, prior, draft, verify):
@@ -497,15 +514,16 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 or stats.get("state_checks") != 4 * stats["rows"]
             ):
                 raise RuntimeError(f"Incomplete live-input comparison on rank {rank}: {stats}")
-            if name in ("ri_int8", "ri_int8_mtp"):
+            if name in _INT8:
                 prior = previous[rank][name] if previous else {}
                 if tp != 8 or stats != reports[0][name]:
                     raise RuntimeError(f"Inconsistent TP8 INT8 coverage on rank {rank}: {stats}")
-                _check_int8(stats, prior, verify, rank)
-                if name == "ri_int8_mtp":
+                routes = name.endswith("_routes")
+                _check_int8(stats, prior, verify, rank, routes=routes)
+                if name.removesuffix("_routes") == "ri_int8_mtp":
                     if "draft_calls" not in stats:
                         raise RuntimeError(f"Missing INT8 draft coverage on rank {rank}")
-                    _check_int8(stats, prior, verify, rank, draft=True)
+                    _check_int8(stats, prior, verify, rank, draft=True, routes=routes)
             if name in ("ri_pages", "ri_gdn_tail") and (
                 stats["sites"] != 30
                 or not 30 <= stats["graphs"] <= 60
@@ -587,7 +605,7 @@ class FastWorker:
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
-            {"ri_experts", "moe", "ri_int8", "ri_int8_mtp"},
+            {"ri_experts", "moe", *_INT8},
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
@@ -639,14 +657,11 @@ class FastWorker:
                     from ri_pages_910a import attach
 
                     ops[name] = attach(stack, self.model_runner.get_model(), path, verify)
-                elif name == "ri_int8":
-                    from ri_int8_910a import attach
-
-                    ops[name] = attach(stack, self.model_runner, *path, verify)
-                elif name == "ri_int8_mtp":
-                    from ri_int8_910a import attach_mtp
-
-                    ops[name] = attach_mtp(stack, self.model_runner, *path, verify)
+                elif name in _INT8:
+                    installer = "attach_mtp" if name.removesuffix("_routes") == "ri_int8_mtp" else "attach"
+                    install = getattr(importlib.import_module("ri_int8_910a"), installer)
+                    kwargs = {"device_routes": True} if name.endswith("_routes") else {}
+                    ops[name] = install(stack, self.model_runner, *path, verify, **kwargs)
                 elif name == "ri_projection":
                     from ri_projection_910a import attach
 
