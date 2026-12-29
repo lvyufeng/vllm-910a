@@ -110,6 +110,8 @@ def _block(gdn, moe, block, pending, history, state, reduce):
 
 
 class _Pair(_StreamBound):
+    labels = _LABELS
+
     def __init__(self, blocks, values, reduce, execute):
         self.blocks, self.reduce, self.execute = blocks, reduce, execute
         self.device = values[0].device
@@ -149,7 +151,7 @@ class _Pair(_StreamBound):
     def compare(self, expected):
         errors = []
         for index, (actual, refs) in enumerate(zip(self.outputs, expected, strict=True)):
-            for label, value, ref in zip(_LABELS[: len(refs)], actual, refs, strict=True):
+            for label, value, ref in zip(self.labels[: len(refs)], actual, refs, strict=True):
                 ref, value = ref.detach().cpu(), value.detach().cpu()
                 if not torch.isfinite(ref).all() or not _bitwise_equal(value, ref):
                     delta = (ref.float() - value.float()).abs().max().item() if value.shape == ref.shape else None
@@ -231,6 +233,9 @@ def _check_private(region, replay, expected, agree, *, measure=_measure):
 
 
 class SegmentCheck:
+    region_type = _Pair
+    replays_per_check = 1
+
     def __init__(
         self,
         blocks,
@@ -258,6 +263,9 @@ class SegmentCheck:
         self.closed = False
         self.calls = self.rows = self.second_column = self.remaps = self.prefills = 0
 
+    def _live(self, region, index, original, kwargs):
+        return original(**kwargs)
+
     def enter(self, original, **kwargs):
         if self.closed or self.pending is not None:
             raise RuntimeError("Inactive or reentrant segment verification")
@@ -278,9 +286,9 @@ class SegmentCheck:
         if n in self.graphs:
             region, replay = self.graphs[n]
         else:
-            region, replay = _Pair(self.blocks, values, self.reduce, self.execute), None
+            region, replay = self.region_type(self.blocks, values, self.reduce, self.execute), None
         region.stage(values)
-        boundary = original(**kwargs)
+        boundary = self._live(region, 0, original, kwargs)
         self.pending = ctx, steps, region, replay, boundary
         return boundary
 
@@ -297,7 +305,7 @@ class SegmentCheck:
         self.pending = None
         if ctx is not self.context() or any(a is not b for a, b in zip(boundary, _inputs(kwargs), strict=True)):
             raise RuntimeError("Delayed HC tuple or context changed between adjacent blocks")
-        result = original(**kwargs)
+        result = self._live(region, 1, original, kwargs)
         n = len(result[0])
         if replay is None:
             replay = self.stack.enter_context(self.record(region))
@@ -307,11 +315,13 @@ class SegmentCheck:
         elif self.observe:
             _accumulate(self.drift, _observe(region, replay, expected))
         else:
-            region.poison()
-            replay()
-            errors = self.agree(region.compare(expected))
-            if errors:
-                raise RuntimeError(f"Segment replay differs from eager, rows={n}: {errors}")
+            for _ in range(self.replays_per_check):
+                region.poison()
+                replay()
+                local = region.compare(expected)
+                errors = self.agree(local)
+                if errors or local:
+                    raise RuntimeError(f"Segment replay differs from eager, rows={n}: {errors or local}")
         self.graphs[n] = region, replay
         slots = tuple(s[0] for s in steps)
         self.remaps += int(self.last is not None and self.last != slots)
@@ -426,7 +436,7 @@ def _domain(stack, tp):
     return reduce, context, agree
 
 
-def attach(stack, runner, *, observe=False, ordered=False):
+def attach(stack, runner, *, observe=False, ordered=False, cuts=False):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.attention import gdn_910a as gdn
@@ -449,17 +459,25 @@ def attach(stack, runner, *, observe=False, ordered=False):
         raise ValueError("Expected the unmodified Qwen4 TP4/TP8 target")
     blocks = core.layers[4], core.layers[5]
     _validate(blocks, tp.world_size)
+    if cuts and (observe or ordered):
+        raise ValueError("Live projection inputs are exclusive to the cut comparison")
     reduce, context, agree = _domain(stack, tp)
+    checker = SegmentCheck
     execute = partial(_block, gdn, moe)
-    if ordered:
+    if cuts:
+        if __package__:
+            from .ri_pair_cuts_910a import CutCheck, cut_block
+        else:
+            from ri_pair_cuts_910a import CutCheck, cut_block
+        checker = CutCheck
+        execute = partial(cut_block, hc_910a, gdn)
+    elif ordered:
         if __package__:
             from .ri_order_910a import ordered_executor
         else:
             from ri_order_910a import ordered_executor
         execute = ordered_executor(blocks, hc_910a, partial(_attention_core, gdn))
-    op = SegmentCheck(
-        blocks, gdn, context, _host_gdn_metadata, reduce, execute, agree, observe=observe, ordered=ordered
-    )
+    op = checker(blocks, gdn, context, _host_gdn_metadata, reduce, execute, agree, observe=observe, ordered=ordered)
     stack.callback(op.close)
     for block, hook in zip(blocks, (op.enter, op.leave), strict=True):
         block.forward = partial(hook, block.forward)

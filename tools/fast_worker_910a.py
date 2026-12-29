@@ -36,6 +36,11 @@ def add_options(parser):
         "--check-segment", action="store_true", help="Check target blocks 4 and 5 on a read-only private graph"
     )
     group.add_argument(
+        "--check-pair-cuts",
+        action="store_true",
+        help="Check two private layers using observed projection and expert products, never replacing live results",
+    )
+    group.add_argument(
         "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
     )
     group.add_argument(
@@ -121,6 +126,7 @@ def configuration(args):
         or args.tbe_fa is not None
         or args.ri_int8 is not None
         or args.check_segment
+        or args.check_pair_cuts
         or args.check_ordered_segment
         or args.check_draft_suffix
         or args.observe_segment
@@ -198,6 +204,16 @@ def configuration(args):
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-segment alone with --check-fast and TP4/TP8")
         options["segment"] = True
+    if args.check_pair_cuts:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            options
+            or not args.check_fast
+            or args.tp_size not in (4, 8)
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError("Use --check-pair-cuts alone with --check-fast, TP4/8 and 3..16 unchunked rows")
+        options["pair_cuts"] = True
     if args.check_ordered_segment:
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-ordered-segment alone with --check-fast and TP4/TP8")
@@ -461,7 +477,7 @@ def validate_reports(replies, tp, options, verify, previous=None):
                     or stats != reports[0][name]
                 ):
                     raise RuntimeError(f"Incomplete GDN prompt coverage on rank {rank}: {stats}")
-            if name == "segment" and (
+            if name in ("segment", "pair_cuts") and (
                 not verify
                 or not 1 <= stats["graphs"] <= min(calls, 2)
                 or not calls <= stats["rows"] <= 2 * calls
@@ -471,6 +487,16 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 or stats != reports[0][name]
             ):
                 raise RuntimeError(f"Incomplete two-block segment coverage on rank {rank}: {stats}")
+            if name == "pair_cuts" and (
+                tp not in (4, 8)
+                or stats["graphs"] != 1 + int(calls < stats["rows"] < 2 * calls)
+                or stats["prefills"] - (previous[rank][name]["prefills"] if previous else 0) != 1
+                or stats.get("frozen") != 16 * calls
+                or stats.get("replays") != 2 * calls
+                or stats.get("internal_checks") != 40 * calls
+                or stats.get("state_checks") != 4 * stats["rows"]
+            ):
+                raise RuntimeError(f"Incomplete live-input comparison on rank {rank}: {stats}")
             if name in ("ri_int8", "ri_int8_mtp"):
                 prior = previous[rank][name] if previous else {}
                 if tp != 8 or stats != reports[0][name]:
@@ -565,7 +591,9 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
-        if {"segment", "ordered_segment", "draft_suffix"} & options.keys() and (len(options) != 1 or not verify):
+        if {"segment", "pair_cuts", "ordered_segment", "draft_suffix"} & options.keys() and (
+            len(options) != 1 or not verify
+        ):
             raise ValueError("The segment check must run alone with verification enabled")
         observe = {"segment_drift", "prefill_shapes"}
         if observe & options.keys() and (verify or not options.keys() <= observe):
@@ -581,11 +609,15 @@ class FastWorker:
             for name, path in options.items():
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
-                elif name in ("segment", "segment_drift", "ordered_segment"):
+                elif name in ("segment", "segment_drift", "ordered_segment", "pair_cuts"):
                     from ri_segment_910a import attach
 
                     ops[name] = attach(
-                        stack, self.model_runner, observe=name == "segment_drift", ordered=name == "ordered_segment"
+                        stack,
+                        self.model_runner,
+                        observe=name == "segment_drift",
+                        ordered=name == "ordered_segment",
+                        cuts=name == "pair_cuts",
                     )
                 elif name == "draft_suffix":
                     from ri_draft_910a import attach
