@@ -7,7 +7,6 @@ once, just before the recorded routed launches. Only the validated, unpadded
 TP-only path is eligible: no events, early reductions or output transforms.
 """
 
-import ctypes as ct
 from functools import partial
 
 import torch
@@ -31,41 +30,20 @@ class JoinedRegion(native.FusedRegion):
         super().__init__(hc, reduce, receiver, shared, oracle=oracle)
         self.graph = graph
         op = graph.op
-        if op.width != 64 or graph.n != self.n or op.device != self.device or len(graph.tensors) != 17:
+        if graph.n != self.n or op.device != self.device:
             raise ValueError("Expected TP8 W8A8 expert storage for this bridge")
         self.local = torch.empty_like(self.inputs[0])
-        self.scratch = tuple(torch.empty_like(t) for t in graph.scratch)
-        self.args = (*graph.tensors[:7], *self.scratch, *graph.tensors[12:])
-        self.saved = tuple(bridge.segment._signature(t) for t in (*self.args, self.local, self.inputs[0]))
-        if any(t.data_ptr() % 32 or not t.is_contiguous() or t.device != self.device for t in self.args):
-            raise ValueError("Expected aligned dense expert operands")
-        self.lib = op.lib
-        int8._setup_experts_lib(self.lib)
-        size = self.lib.moe_record_bytes()
-        if not 0 < size <= 4096:
-            raise RuntimeError("Invalid W8A8 recording descriptor size")
-        self.expert_warmup, self.expert_command = ct.create_string_buffer(size), ct.create_string_buffer(size)
+        self.expert = int8.ExpertCommands(graph, graph.x, graph.ids, graph.weights, graph.out)
+        self.saved = tuple(map(bridge.segment._signature, (self.local, self.inputs[0])))
 
     def stage(self, receiver, shared, hidden, injection):
-        self.graph.check_storage()
-        args = (*self.graph.tensors[:7], *self.scratch, *self.graph.tensors[12:], self.local, self.inputs[0])
-        if self.graph.op.lib is not self.lib or tuple(map(bridge.segment._signature, args)) != self.saved:
+        self.expert.check_storage()
+        if tuple(map(bridge.segment._signature, (self.local, self.inputs[0]))) != self.saved:
             raise RuntimeError("Joined expert storage changed after recording")
         super().stage(receiver, shared, hidden, injection)
 
     def local_shard(self):
-        stream = torch.npu.current_stream(self.device).npu_stream
-        if stream == self.execution.npu_stream:
-            command = self.expert_warmup
-        elif stream == self.capture_stream.npu_stream:
-            command = self.expert_command
-        else:
-            raise RuntimeError("Unexpected joined recording stream")
-        # These resets are recorded tasks, not a Python loop on the hot path.
-        for t in self.scratch:
-            t.zero_()
-        self.expert_pointers = int8._record_experts(self.lib, command, self.n, 64, self.args, stream)
-        torch.add(self.inputs[0], self.graph.out, out=self.local)
+        torch.add(self.inputs[0], self.expert.submit(self), out=self.local)
         return self.local
 
     def check_join(self, replay, merge, original, agree, shared, reference, hidden, injection):

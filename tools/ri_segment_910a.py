@@ -352,8 +352,8 @@ class SegmentCheck:
         self.graphs.clear()
 
 
-def _validate(blocks, tp):
-    for block in blocks:
+def _validate(blocks, tp, *, hooks=None):
+    for i, block in enumerate(blocks):
         if (
             block.layer_type != "linear_attention"
             or block.ple is not None
@@ -377,10 +377,10 @@ def _validate(blocks, tp):
             or hasattr(layer, "_ri_pages_910a")
         ):
             raise ValueError("Unsupported Qwen4 segment GDN layout")
-        _validate_mlp(block.mlp, tp)
+        _validate_mlp(block.mlp, tp, hook=None if hooks is None else hooks[i])
 
 
-def _validate_mlp(mlp, tp):
+def _validate_mlp(mlp, tp, *, hook=None):
     owner = mlp.experts
     routed = owner.routed_experts
     if (
@@ -401,7 +401,7 @@ def _validate_mlp(mlp, tp):
         or routed.w2_weight.shape != (256, 2048, 512 // tp)
         or routed.w13_weight.dtype != torch.float16
         or routed.w2_weight.dtype != torch.float16
-        or "apply" in vars(routed.quant_method)
+        or ("apply" in vars(routed.quant_method) if hook is None else routed.quant_method.apply is not hook)
     ):
         raise ValueError("Expected TP-only Qwen4 FP16 routing without extra hooks")
     if not mlp.replicate_shared_expert and owner.ascend_shared_experts.parallel_mode().name != "TENSOR_PARALLEL":
@@ -436,7 +436,7 @@ def _domain(stack, tp):
     return reduce, context, agree
 
 
-def attach(stack, runner, *, observe=False, ordered=False, cuts=False):
+def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8=None):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.attention import gdn_910a as gdn
@@ -458,7 +458,16 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False):
     ):
         raise ValueError("Expected the unmodified Qwen4 TP4/TP8 target")
     blocks = core.layers[4], core.layers[5]
-    _validate(blocks, tp.world_size)
+    hooks = None
+    if live_int8 is not None:
+        if not cuts or observe or ordered or tp.world_size != 8:
+            raise ValueError("Only the TP8 INT8 pair comparison accepts expert hooks")
+        if __package__:
+            from .ri_pair_int8_910a import Int8Check, checked_hooks
+        else:
+            from ri_pair_int8_910a import Int8Check, checked_hooks
+        hooks = checked_hooks(blocks, live_int8)
+    _validate(blocks, tp.world_size, hooks=hooks)
     if cuts and (observe or ordered):
         raise ValueError("Live projection inputs are exclusive to the cut comparison")
     reduce, context, agree = _domain(stack, tp)
@@ -469,7 +478,7 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False):
             from .ri_pair_cuts_910a import CutCheck, cut_block
         else:
             from ri_pair_cuts_910a import CutCheck, cut_block
-        checker = CutCheck
+        checker = CutCheck if hooks is None else partial(Int8Check, hooks=hooks)
         execute = partial(cut_block, hc_910a, gdn)
     elif ordered:
         if __package__:

@@ -296,6 +296,75 @@ class _ExpertGraph:
             raise RuntimeError("INT8 expert storage changed after graph recording")
 
 
+class ExpertCommands:
+    """Embed four TP8 launches in an enclosing recording, not a nested RI.
+
+    Only packed parameters and shape metadata come from the checked reader.
+    The caller chooses the input and output addresses. Scratch and the two
+    ABI descriptors are private even when the eager operator is shared.
+    """
+
+    def __init__(self, graph, x, ids, weights, out):
+        self.graph = graph
+        op, n = graph.op, graph.n
+        if (
+            op.width != 64
+            or n not in (1, 2)
+            or len(graph.tensors) != 17
+            or x.shape != (n, 2048)
+            or out.shape != x.shape
+            or ids.shape != (n, 8)
+            or weights.shape != ids.shape
+            or x.dtype != torch.float16
+            or out.dtype != x.dtype
+            or ids.dtype != torch.int32
+            or weights.dtype != x.dtype
+        ):
+            raise ValueError("Expected TP8 W8A8 expert storage for one or two rows")
+        self.x, self.ids, self.weights, self.out = x, ids, weights, out
+        self.scratch = tuple(torch.empty_like(t) for t in graph.scratch)
+        self.args = self.buffers()
+        if any(t.data_ptr() % 32 or not t.is_contiguous() or t.device != op.device for t in self.args):
+            raise ValueError("Expected aligned dense expert operands")
+        if op.device.type == "npu":
+            import torch_npu
+
+            if any(torch_npu.get_npu_format(t) not in (0, 2) for t in self.args):
+                raise ValueError("Expected base-format expert operands")
+        self.saved = tuple((t.data_ptr(), t.shape, t.dtype) for t in self.args)
+        self.lib = op.lib
+        _setup_experts_lib(self.lib)
+        size = self.lib.moe_record_bytes()
+        if not 0 < size <= 4096:
+            raise RuntimeError("Invalid W8A8 recording descriptor size")
+        self.warmup, self.command = ct.create_string_buffer(size), ct.create_string_buffer(size)
+
+    def buffers(self):
+        op = self.graph.op
+        return (self.x, self.ids, self.weights, *op.packed, *self.scratch, self.out, *op.params[self.graph.n])
+
+    def check_storage(self):
+        self.graph.check_storage()
+        if self.graph.op.lib is not self.lib or any(
+            t is not original or (t.data_ptr(), t.shape, t.dtype) != layout or not t.is_contiguous()
+            for t, original, layout in zip(self.buffers(), self.args, self.saved, strict=True)
+        ):
+            raise RuntimeError("Embedded expert storage changed after recording")
+
+    def submit(self, region):
+        stream = torch.npu.current_stream(region.device).npu_stream
+        if stream == region.execution.npu_stream:
+            command = self.warmup
+        elif stream == region.capture_stream.npu_stream:
+            command = self.command
+        else:
+            raise RuntimeError("Unexpected embedded expert recording stream")
+        for t in self.scratch:
+            t.zero_()
+        self.pointers = _record_experts(self.lib, command, self.graph.n, 64, self.args, stream)
+        return self.out
+
+
 class ExpertReplay:
     """One local expert graph per row count. First replay and optional later checks use eager INT8."""
 

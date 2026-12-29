@@ -48,6 +48,8 @@ def _projections(block):
 
 
 class _Sample:
+    internal = _INTERNAL
+
     def __init__(self, block, x):
         tp = block.linear_attn.tp_size
         if tp not in (4, 8) or x.dtype != torch.float16 or x.shape not in ((1, 8192), (2, 8192)):
@@ -130,7 +132,7 @@ class _Sample:
             owner._maybe_fused_muls_add = partial(self._merge, owner._maybe_fused_muls_add)
             stack.callback(delattr, owner, "_maybe_fused_muls_add")
             out = original(**kwargs)
-        if self.seen != self.products.keys() | set(_INTERNAL):
+        if self.seen != self.products.keys() | set(self.internal):
             raise RuntimeError("Incomplete live product or reference coverage")
         self.frozen += len(self.products)
         return out
@@ -144,41 +146,49 @@ def _mix(hc, mixer, pending, products, name):
     return hidden, x, inj, norm, activated
 
 
-def cut_block(hc, gdn, block, pending, history, state, reduce, products):
+def cut_block(hc, gdn, block, pending, history, state, reduce, products, *, expert=None):
     hidden, x, inj, norm, activated = _mix(hc, block.attn_hyper_connection, pending, products, "attn")
     layer = block.linear_attn
     core, updates = segment._attention_core(gdn, layer, history, state, products["qkvz"], products["ba"], x.dtype)
     attn = reduce(F.linear(core, layer.out_proj.weight))
     hidden, mlp, inj, norm2, activated2 = _mix(hc, block.mlp_hyper_connection, (hidden, attn, inj), products, "mlp")
-    local = products["shared"] + products["routed"]
+    routed = products["routed"] if expert is None else expert(mlp)
+    local = products["shared"] + routed
     # The same mixed input feeds two distinct projections. Check both taps.
     internal = (norm, activated, x, x, core, attn, norm2, activated2, mlp, local)
+    if expert is not None:
+        internal += (routed,)
     return (hidden, reduce(local), inj), (*internal, *updates)
 
 
 class _CutPair(segment._Pair):
+    sample_type = _Sample
     labels = (*_INTERNAL, *segment._LABELS)
 
     def __init__(self, blocks, values, reduce, execute):
         super().__init__(blocks, values, reduce, execute)
-        self.samples = tuple(_Sample(block, self.inputs[0]) for block in blocks)
+        self.samples = tuple(self.sample_type(block, self.inputs[0]) for block in blocks)
         self.checked = self.internal_checks = self.state_checks = 0
+
+    def _execute(self, block, pending, history, state, sample):
+        return self.execute(block, pending, history, state, self.reduce, sample.products)
 
     def evaluate(self):
         pending = self.inputs[:3]
         outputs = []
         for index, (block, sample) in enumerate(zip(self.blocks, self.samples, strict=True)):
             history, state = self.inputs[3 + 2 * index : 5 + 2 * index]
-            pending, other = self.execute(block, pending, history, state, self.reduce, sample.products)
+            pending, other = self._execute(block, pending, history, state, sample)
             # Never poison the tensors that are reused as recorded inputs.
-            values = (*other[: len(_INTERNAL)], *pending, *other[len(_INTERNAL) :])
+            count = len(sample.internal)
+            values = (*other[:count], *pending, *other[count:])
             outputs.append(tuple(t.contiguous().clone() for t in values))
         return outputs
 
     def compare(self, expected):
         refs = []
         for sample, layer in zip(self.samples, expected, strict=True):
-            refs.append((*(sample.refs[name] for name in _INTERNAL), *layer))
+            refs.append((*(sample.refs[name] for name in sample.internal), *layer))
         errors = super().compare(refs)
         if not errors:
             self.checked += 1

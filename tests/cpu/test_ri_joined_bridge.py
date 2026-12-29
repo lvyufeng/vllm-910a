@@ -95,8 +95,8 @@ def _record(rig, region):
         rig.stream.npu_stream = 88
     # Hold a snapshot of the recorded pointers. Replaying must never consult
     # a later eager call or a new pointer table to obtain the correct result.
-    args = tuple(region.expert_pointers)
-    assert args == tuple(t.data_ptr() for t in region.args)
+    args = tuple(region.expert.pointers)
+    assert args == tuple(t.data_ptr() for t in region.expert.args)
     assert not set(args[7:12]) & {t.data_ptr() for t in region.graph.scratch}
 
     def replay():
@@ -318,7 +318,7 @@ def test_rejects_rebound_graph_operands_before_replay(lab, field):
         if field == "local":
             region.local = region.local.clone()
         if field == "scratch":
-            region.scratch[0].data = region.scratch[0].clone()
+            region.expert.scratch[0].data = region.expert.scratch[0].clone()
         if field == "packed":
             region.graph.op.packed[0].data = region.graph.op.packed[0].clone()
         if field == "weight":

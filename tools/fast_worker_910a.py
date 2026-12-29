@@ -43,6 +43,11 @@ def add_options(parser):
         help="Check two private layers using observed projection and expert products, never replacing live results",
     )
     group.add_argument(
+        "--check-pair-int8",
+        action="store_true",
+        help="Recompute both routed experts in a private TP8 layer pair using this step's checked device routes",
+    )
+    group.add_argument(
         "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
     )
     group.add_argument(
@@ -145,6 +150,7 @@ def configuration(args):
         or args.ri_int8 is not None
         or args.check_segment
         or args.check_pair_cuts
+        or args.check_pair_int8
         or args.check_ordered_segment
         or args.check_draft_suffix
         or args.observe_segment
@@ -235,6 +241,18 @@ def configuration(args):
         ):
             raise ValueError("Use --check-pair-cuts alone with --check-fast, TP4/8 and 3..16 unchunked rows")
         options["pair_cuts"] = True
+    if args.check_pair_int8:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        required = "ri_int8_mtp_routes" if args.mtp else "ri_int8_routes"
+        if (
+            set(options) != {required}
+            or not args.check_fast
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError(
+                "Use --check-pair-int8 only with --ri-int8, --ri-device-routes, --check-fast and 3..16 unchunked rows"
+            )
+        options["pair_int8"] = required
     if args.check_ordered_segment:
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-ordered-segment alone with --check-fast and TP4/TP8")
@@ -520,7 +538,7 @@ def validate_reports(replies, tp, options, verify, previous=None):
                     or stats != reports[0][name]
                 ):
                     raise RuntimeError(f"Incomplete GDN prompt coverage on rank {rank}: {stats}")
-            if name in ("segment", "pair_cuts") and (
+            if name in ("segment", "pair_cuts", "pair_int8") and (
                 not verify
                 or not 1 <= stats["graphs"] <= min(calls, 2)
                 or not calls <= stats["rows"] <= 2 * calls
@@ -530,16 +548,25 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 or stats != reports[0][name]
             ):
                 raise RuntimeError(f"Incomplete two-block segment coverage on rank {rank}: {stats}")
-            if name == "pair_cuts" and (
+            if name in ("pair_cuts", "pair_int8") and (
                 tp not in (4, 8)
                 or stats["graphs"] != 1 + int(calls < stats["rows"] < 2 * calls)
                 or stats["prefills"] - (previous[rank][name]["prefills"] if previous else 0) != 1
-                or stats.get("frozen") != 16 * calls
+                or stats.get("frozen") != (14 if name == "pair_int8" else 16) * calls
                 or stats.get("replays") != 2 * calls
-                or stats.get("internal_checks") != 40 * calls
+                or stats.get("internal_checks") != (44 if name == "pair_int8" else 40) * calls
                 or stats.get("state_checks") != 4 * stats["rows"]
             ):
                 raise RuntimeError(f"Incomplete live-input comparison on rank {rank}: {stats}")
+            if name == "pair_int8" and (
+                tp != 8
+                or options[name] not in ("ri_int8_routes", "ri_int8_mtp_routes")
+                or set(report) != {name, options[name]}
+                or stats.get("route_snapshots") != 2 * calls
+                or stats.get("routed_checks") != 4 * calls
+                or report[options[name]]["calls"] != 40 * (calls + stats["prefills"])
+            ):
+                raise RuntimeError(f"Incomplete INT8 pair comparison on rank {rank}: {stats}")
             if name in _INT8:
                 prior = previous[rank][name] if previous else {}
                 if tp != 8 or stats != reports[0][name]:
@@ -644,6 +671,12 @@ class FastWorker:
             len(options) != 1 or not verify
         ):
             raise ValueError("The segment check must run alone with verification enabled")
+        if "pair_int8" in options and (
+            not verify
+            or options["pair_int8"] not in ("ri_int8_routes", "ri_int8_mtp_routes")
+            or set(options) != {"pair_int8", options["pair_int8"]}
+        ):
+            raise ValueError("The INT8 pair requires only matching verified device routes")
         observe = {"segment_drift", "prefill_shapes"}
         if observe & options.keys() and (verify or not options.keys() <= observe):
             raise ValueError("Use read-only drift observations without accelerator hooks")
@@ -655,12 +688,18 @@ class FastWorker:
             raise RuntimeError("Explicit execution requires a 910A worker with TASK_QUEUE_ENABLE=0")
         ops = {}
         with ExitStack() as stack:
-            # Install the joined recorder last so it is closed before the
-            # expert buffers it reads, regardless of RPC dictionary order.
-            for name in sorted(options, key=lambda key: key == "ri_joined_bridge"):
+            # Destroy dependent recordings before closing their INT8 readers,
+            # regardless of the order of options received over RPC.
+            for name in sorted(options, key=lambda key: key in ("ri_joined_bridge", "pair_int8")):
                 path = options[name]
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
+                elif name == "pair_int8":
+                    from ri_segment_910a import attach
+
+                    live = ops[path]
+                    target = live.target if path == "ri_int8_mtp_routes" else live
+                    ops[name] = attach(stack, self.model_runner, cuts=True, live_int8=target)
                 elif name in ("segment", "segment_drift", "ordered_segment", "pair_cuts"):
                     from ri_segment_910a import attach
 
