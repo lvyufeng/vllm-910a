@@ -97,10 +97,13 @@ class FusedRegion(bridge._Region):
             raise RuntimeError("Native HC bridge storage changed after recording")
         super().stage(receiver, *values)
 
+    def local_shard(self):
+        return self.inputs[0]
+
     def compute(self):
         # The private sum and FP32 weight conversion are on the same stream as
         # the raw kernel. Do not borrow eager scratch or synchronize in capture.
-        self.outputs[0].copy_(self.reduce(self.inputs[0]))
+        self.outputs[0].copy_(self.reduce(self.local_shard()))
         self.scale.copy_(self.weight)
         stream = torch.npu.current_stream(self.device).npu_stream
         if stream == self.execution.npu_stream:

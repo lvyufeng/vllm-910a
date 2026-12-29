@@ -35,6 +35,7 @@ def copy_bundle(stage, runtime, cfg):
         "ri_draft_910a",
         "ri_bridge_910a",
         "ri_fused_bridge_910a",
+        "ri_joined_bridge_910a",
         "ri_prompt_910a",
         "ri_prefill_910a",
         "ri_projection_910a",

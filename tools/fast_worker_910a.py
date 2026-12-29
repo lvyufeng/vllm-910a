@@ -9,6 +9,7 @@ from functools import partial
 
 
 _INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes"}
+_BRIDGES = {"ri_bridge", "ri_fused_bridge", "ri_joined_bridge"}
 _LIBRARIES = {
     "hc": "vllm_ascend.models.qwen4_exp.fused_hc_910a",
     "gdn": "vllm_ascend.attention.fused_gdn_910a",
@@ -80,6 +81,11 @@ def add_options(parser):
         metavar="DSO",
         help="Replay the expert TP sum and native HC combine with a v2 HC library",
     )
+    group.add_argument(
+        "--ri-join-experts",
+        action="store_true",
+        help="Check W8A8 experts and local merge inside the fused bridge (requires device routes and --check-fast)",
+    )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
@@ -96,6 +102,10 @@ def configuration(args):
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
     if args.ri_device_routes and args.ri_int8 is None:
         raise ValueError("--ri-device-routes requires --ri-int8")
+    if args.ri_join_experts and (not args.ri_device_routes or args.ri_fused_bridge is None or not args.check_fast):
+        raise ValueError(
+            "--ri-join-experts requires --ri-int8, --ri-device-routes, --ri-fused-bridge and --check-fast"
+        )
     if args.stream_hc is not None:
         if "hc" in options or args.tp_size not in (4, 8):
             raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
@@ -203,6 +213,8 @@ def configuration(args):
         mode = "mtp" if args.mtp else "ar"
         if args.ri_bridge:
             options["ri_bridge"] = mode
+        elif args.ri_join_experts:
+            options["ri_joined_bridge"] = (mode, options.pop("ri_fused_bridge"))
         else:
             options["ri_fused_bridge"] = (mode, options["ri_fused_bridge"])
     if args.tbe_fa is not None:
@@ -417,6 +429,19 @@ def _fused_coverage(stats, baseline, prior, verify):
     )
 
 
+def _joined_coverage(stats, report, draft):
+    experts = report.get("ri_int8_mtp_routes" if draft else "ri_int8_routes")
+    if not experts or stats.get("joined") != stats["calls"] or stats.get("handoff_checks") != stats["calls"]:
+        return False
+    # All target layers see the same decode rows, except layer zero keeps
+    # its own graph before PLE. Each request also supplies a full prompt.
+    prompts = stats["prefills"] // stats["sites"]
+    target = stats["calls"] - stats["draft_calls"]
+    return experts["calls"] == (prompts + target // 39) * 40 and experts.get("draft_calls", 0) == (
+        prompts + stats["draft_calls"] if draft else 0
+    )
+
+
 def validate_reports(replies, tp, options, verify, previous=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -438,8 +463,8 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
-            if name in ("ri_bridge", "ri_fused_bridge"):
-                native = name == "ri_fused_bridge"
+            if name in _BRIDGES:
+                native = name != "ri_bridge"
                 draft = (options[name][0] if native else options[name]) == "mtp"
                 prior = previous[rank][name] if previous else {}
                 if (
@@ -448,6 +473,7 @@ def validate_reports(replies, tp, options, verify, previous=None):
                     or not _bridge_coverage(stats, prior, draft, verify)
                     or (not native and stats != reports[0][name])
                     or (native and not _fused_coverage(stats, reports[0][name], prior, verify))
+                    or (name == "ri_joined_bridge" and (not verify or not _joined_coverage(stats, report, draft)))
                 ):
                     raise RuntimeError(f"Incomplete expert/HC bridge coverage on rank {rank}: {stats}")
             if name == "stream_hc":
@@ -601,7 +627,7 @@ class FastWorker:
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
         groups = (
-            {"hc", "stream_hc", "ri_bridge", "ri_fused_bridge"},
+            {"hc", "stream_hc", *_BRIDGES},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
             {"ri_qsa", "tbe_fa"},
@@ -609,6 +635,11 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        if "ri_joined_bridge" in options:
+            mode = options["ri_joined_bridge"][0]
+            required = "ri_int8_mtp_routes" if mode == "mtp" else "ri_int8_routes"
+            if required not in options or not verify:
+                raise ValueError("Joined bridge requires matching INT8 device routes and --check-fast")
         if {"segment", "pair_cuts", "ordered_segment", "draft_suffix"} & options.keys() and (
             len(options) != 1 or not verify
         ):
@@ -624,7 +655,10 @@ class FastWorker:
             raise RuntimeError("Explicit execution requires a 910A worker with TASK_QUEUE_ENABLE=0")
         ops = {}
         with ExitStack() as stack:
-            for name, path in options.items():
+            # Install the joined recorder last so it is closed before the
+            # expert buffers it reads, regardless of RPC dictionary order.
+            for name in sorted(options, key=lambda key: key == "ri_joined_bridge"):
+                path = options[name]
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
                 elif name in ("segment", "segment_drift", "ordered_segment", "pair_cuts"):
@@ -666,10 +700,12 @@ class FastWorker:
                     from ri_projection_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
-                elif name in ("ri_bridge", "ri_fused_bridge"):
-                    mode, *libs = path if name == "ri_fused_bridge" else (path,)
+                elif name in _BRIDGES:
+                    mode, *libs = path if name != "ri_bridge" else (path,)
                     if mode != ("mtp" if self.model_runner.speculator is not None else "ar"):
                         raise ValueError("Expert/HC bridge mode does not match the worker")
+                    if name == "ri_joined_bridge":
+                        libs.append(ops[required])
                     module = importlib.import_module(name + "_910a")
                     ops[name] = module.attach(stack, self.model_runner, verify, *libs)
                 elif name in ("ri_qsa", "tbe_fa"):

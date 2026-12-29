@@ -306,6 +306,7 @@ class ExpertReplay:
         self.op = op
         self.stream = op.stream
         self.routes = routes
+        self.join = None  # optional owner of the combined 1/2-row recording
         self.verify = verify
         self.record = record or self._record
         self.stack = ExitStack()
@@ -362,14 +363,16 @@ class ExpertReplay:
             raise ValueError(f"INT8 expert replay supports 1..{self.MAX_ROWS} rows")
         first = n not in self.graphs
         ids, weights = self._validate(x, topk_weights, topk_ids, first or self.verify)
+        join = self.join if n <= 2 else None
         try:
             if not first:
                 graph = self.graphs[n]
                 graph.check_storage()
+                if graph.join is not join:
+                    raise RuntimeError("INT8 graph owner changed after recording")
                 if self.routes is not None and (graph.ids is not ids or graph.weights is not weights):
                     raise RuntimeError("INT8 route buffers no longer match the expert graph")
-            if first or self.verify:
-                reference = op(x, topk_weights, topk_ids)
+            reference = op(x, topk_weights, topk_ids) if first or self.verify else None
             if first:
                 x_static = x.contiguous().clone()
                 if self.routes is None:
@@ -383,19 +386,28 @@ class ExpertReplay:
                 params = tuple(op.params[n])
                 tensors = (x_static, ids_static, weights_static, *packed, *scratch, out, *params)
                 graph = _ExpertGraph(op, n, tensors, scratch, packed, params)
-                graph.replay = self.stack.enter_context(self.record(graph))
+                graph.join = join
+                if join is None:
+                    graph.replay = self.stack.enter_context(self.record(graph))
             graph.x.copy_(x)
             if self.routes is None:
                 graph.ids.copy_(ids)
                 graph.weights.copy_(topk_weights.to(torch.float16))
-            for tensor in graph.scratch:
-                tensor.zero_()
-            graph.out.fill_(-1024)
-            graph.replay()
+            if join is not None:
+                # The joint recorder checks the routed shard together with
+                # the local sum, TP result and HC pair before returning it.
+                result = join(graph, x, reference)
+            else:
+                for tensor in graph.scratch:
+                    tensor.zero_()
+                graph.out.fill_(-1024)
+                graph.replay()
+                if first or self.verify:
+                    expected = reference.cpu()
+                    if not torch.isfinite(expected).all() or not _bitwise_equal(graph.out, expected):
+                        raise RuntimeError(f"INT8 expert graph rows={n} differs bitwise from eager INT8")
+                result = graph.out.clone()
             if first or self.verify:
-                expected = reference.cpu()
-                if not torch.isfinite(expected).all() or not _bitwise_equal(graph.out, expected):
-                    raise RuntimeError(f"INT8 expert graph rows={n} differs bitwise from eager INT8")
                 self.checked += 1
                 if first:
                     self.first_checked += 1
@@ -403,7 +415,7 @@ class ExpertReplay:
                 self.graphs[n] = graph
             self.calls += 1
             self.rows += n
-            return graph.out.clone()
+            return result
         except BaseException:
             self.close()
             raise

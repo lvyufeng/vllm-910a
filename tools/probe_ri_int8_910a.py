@@ -6,6 +6,7 @@ import json
 import os
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -74,8 +75,87 @@ def check_routes(op):
         return dict(**stats, rejected=rejected, expert_checks=graph.checked)
 
 
+def check_joined(op, hc_library):
+    """Preflight the native task sequence, not HCCL or the distributed hooks."""
+    if __package__:
+        from . import probe_fused_hc_910a as hc_probe, ri_decode_910a as decode, ri_joined_bridge_910a as joined
+    else:
+        import probe_fused_hc_910a as hc_probe
+        import ri_decode_910a as decode
+        import ri_joined_bridge_910a as joined
+
+    if op.width != 64:
+        raise ValueError("Use a TP8 expert shard for the joined bridge probe")
+    fused, hc = hc_probe._modules()
+    _, oracle = joined.native.runtimes(fused, hc_library, True)
+    regions, samples = {}, {1: [], 2: []}
+    with ExitStack() as stack:
+        guard = DeviceRoutes(op.device)
+        stack.callback(guard.close)
+        reader = ExpertReplay(op, verify=True, routes=guard)
+        stack.callback(reader.close)
+
+        def run(graph, x, reference):
+            n = len(x)
+            # Input cycling also restores the shared contribution and HC
+            # inputs on the final replay. No distributed state is involved.
+            case = hc_probe._to_device(hc_probe.make_case(n, seed=910 + len(samples[n]) % 4), op.device)
+            shared, hidden, injection = case["block"], case["hidden"], case["injection"]
+            first = n not in regions
+            if first:
+                receiver = SimpleNamespace(
+                    hc_norm=SimpleNamespace(weight=case["weight"]),
+                    config=SimpleNamespace(rms_norm_eps=1e-6),
+                    hc_count=4,
+                )
+                region = joined.JoinedRegion(hc, lambda t: t * 2, receiver, shared, oracle=oracle, graph=graph)
+            else:
+                region, receiver, replay = regions[n]
+            region.stage(receiver, shared, hidden, injection)
+            if first:
+                replay = stack.enter_context(decode._record(region))
+                regions[n] = region, receiver, replay
+            region.check_join(
+                replay,
+                lambda a, b, **kw: a + b,
+                lambda v, *_: v.mul_(2),
+                lambda errors: errors,
+                shared,
+                reference,
+                hidden,
+                injection,
+            )
+            samples[n].append(
+                tuple(t.detach().to("cpu", copy=True) for t in (graph.out, region.local, *region.outputs))
+            )
+            return graph.out.clone()
+
+        reader.join = run
+        for pairs in zip(_cases(1), _cases(2), strict=True):
+            for x, ids, weights in pairs:
+                reader(x.to(op.device), weights.float().to(op.device), ids.to(op.device))
+        for seq in samples.values():
+            if any(not _bitwise_equal(a, b) for a, b in zip(seq[0], seq[-1], strict=True)) or any(
+                _bitwise_equal(a[0], b[0]) for a, b in zip(seq, seq[1:])
+            ):
+                raise RuntimeError("Joined replay did not follow or restore its inputs")
+        stats = oracle.stats()
+        if (
+            len(regions) != 2
+            or reader.calls != 10
+            or reader.checked != 10
+            or reader.rows != 15
+            or guard.calls != 10
+            or guard.audits != 10
+            or stats["verify_calls"] != 10
+            or stats["fallbacks"]
+        ):
+            raise RuntimeError("Incomplete joined native checks")
+        return dict(graphs=2, checks=reader.checked, rows=reader.rows, max_abs=stats["max_abs_error"])
+
+
 @torch.inference_mode()
-def verify(model, head_lib, expert_lib, tp, device, *, device_routes=False):
+def verify(model, head_lib, expert_lib, tp, device, *, device_routes=False, joined_hc=None):
     w13, w2 = experts.load_shard(model, 0, tp, 0)
     op = experts.Int8Experts(w13, w2, expert_lib, device)
     del w13, w2
@@ -117,6 +197,8 @@ def verify(model, head_lib, expert_lib, tp, device, *, device_routes=False):
         result = dict(tp=tp, rank=0, layer=0, expert=ms, head=hs)
     if device_routes:
         result["device_routes"] = check_routes(op)
+    if joined_hc is not None and tp == 8:
+        result["joined"] = check_joined(op, joined_hc)
     return result
 
 
@@ -129,6 +211,9 @@ def main():
         "--check-device-routes",
         action="store_true",
         help="Also test guarded device routes and invalid input rejection",
+    )
+    parser.add_argument(
+        "--check-joined-hc", type=Path, metavar="HC_DSO", help="Also test a TP8 shard with a v2 HC library"
     )
     args = parser.parse_args()
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
@@ -148,7 +233,8 @@ def main():
             args.int8_moe,
             tp,
             torch.device("npu:0"),
-            device_routes=args.check_device_routes,
+            device_routes=args.check_device_routes or args.check_joined_hc is not None,
+            joined_hc=args.check_joined_hc,
         )
         print("RI_INT8_OK", json.dumps(result, allow_nan=False), flush=True)
 

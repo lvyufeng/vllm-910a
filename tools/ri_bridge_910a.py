@@ -163,6 +163,14 @@ class Bridge:
         ):
             raise RuntimeError("Expected an unreduced, unpadded TP expert shard")
         key = index, n
+        region = self._resolve(key, receiver, states, hidden, injection, original, trunc_size, output_is_reduced)
+        # Keep the actual in-place reduction contract, including the view
+        # returned by the unpadded Qwen3NextSparseMoeBlock wrapper.
+        states.copy_(region.outputs[0])
+        self.ready = key, ctx, hidden, states, injection, region
+        return states[..., :trunc_size] if trunc_size else states
+
+    def _resolve(self, key, receiver, states, hidden, injection, original, trunc_size, output_is_reduced):
         first = key not in self.graphs
         if first:
             region = self.region_type(self.hc, self.reduce, receiver, states)
@@ -176,13 +184,9 @@ class Bridge:
             self.checked += 1
         else:
             replay()
-        # Keep the actual in-place reduction contract, including the view
-        # returned by the unpadded Qwen3NextSparseMoeBlock wrapper.
-        states.copy_(region.outputs[0])
-        self.ready = key, ctx, hidden, states, injection, region
         if first:
             self.graphs[key] = region, replay
-        return states[..., :trunc_size] if trunc_size else states
+        return region
 
     def hc_combine_norm(self, residual, block_output, injection_logits, norm_weight, eps, hc_count):
         if self.ready is None:
