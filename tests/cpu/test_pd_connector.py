@@ -426,7 +426,11 @@ def test_private_state_dir_and_config_validation(mod, tmp_path):
     _scheduler(mod, non_empty, groups, producer=False)  # consumer may observe a non-empty dir
 
     loose = tmp_path / "loose"
-    loose.mkdir(mode=0o755)
+    # A private deployment may use umask 0077, which would turn mkdir(0755)
+    # into an owner-only directory and never exercise the rejection path.
+    loose.mkdir(mode=0o700)
+    loose.chmod(0o755)
+    assert stat.S_IMODE(loose.stat().st_mode) == 0o755
     _expect_value_error(lambda: _scheduler(mod, loose, groups, producer=False), "0700")
     link = tmp_path / "link"
     link.symlink_to(fresh)
