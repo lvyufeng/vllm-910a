@@ -12,7 +12,7 @@ import json
 import math
 import os
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 
@@ -210,7 +210,8 @@ def _vote(store, step, rank, errors):
     return {i: result for i, result in enumerate(votes) if result}
 
 
-def _worker(rank, directory, args):
+@contextmanager
+def domains(rank, directory, home):
     import torch_npu
 
     if torch.npu.device_count() != TP:
@@ -222,13 +223,12 @@ def _worker(rank, directory, args):
         raise RuntimeError("Expected the selected 910A on this local rank")
     store = dist.FileStore(str(directory / "rendezvous"), TP)
     store.set_timeout(_TIMEOUT)
-    votes = 0
 
     def agree(errors):
-        nonlocal votes
-        votes += 1
-        return _vote(store, votes, rank, errors)
+        agree.votes += 1
+        return _vote(store, agree.votes, rank, errors)
 
+    agree.votes = 0
     with ExitStack() as stack:
         dist.init_process_group("hccl", rank=rank, world_size=TP, store=store, timeout=_TIMEOUT)
         stack.callback(dist.destroy_process_group)
@@ -236,55 +236,60 @@ def _worker(rank, directory, args):
             # Force c10d's lazy communicator setup on all ranks before creating
             # the second domain, in the same order as the device control.
             _warm_sum(device, rank, _eager)
-            _check_mappings(args.home)
-            reduce = _PrivateSum(args.home, store, rank, device)
+            _check_mappings(home)
+            reduce = _PrivateSum(home, store, rank, device)
             stack.callback(reduce.close)
             _check_sums(device, rank, reduce, _eager)
-            op = experts.Int8Experts(*_shard(args.checkpoint, rank), args.int8_moe, device)
-            timed = getattr(args, "time_joined", False)
-            kwargs = {"comparison": bench.Comparison(device, agree)} if timed else {}
-            result = _check_joined(op, args.hc, rank, reduce, _eager, agree, **kwargs)
-            # Split adds one tail warm-up and recording per shape, never a
-            # Python reduction during a timed replay.
-            if votes != 10 + (bench.EXTRA_VOTES if timed else 0) or reduce.calls != (13 if timed else 9):
-                raise RuntimeError("Incomplete TP8 joined graph checks")
-            if getattr(args, "check_draft_int8", False):
-                from vllm_ascend.models.qwen4_exp import hc_910a
+            yield device, reduce, agree
+            _check_mappings(home)
 
-                result["draft"] = draft_probe.verify(hc_910a, rank, op, reduce, _eager, agree)
-                # One prompt vote, then per decode: staging, two route checks,
-                # comparison, final audit, isolation. Two sums per evaluation.
-                if votes != 10 + 1 + 6 * 6 or reduce.calls != 9 + 2 * 2 * 2 + 6 * 2 * 2:
-                    raise RuntimeError("Unexpected draft votes or Python HCCL submissions")
-            if getattr(args, "check_pair", False):
-                from vllm_ascend.attention import gdn_910a
-                from vllm_ascend.models.qwen4_exp import hc_910a
 
-                shard = synthetic_shard(TP, torch.Generator(device="cpu").manual_seed(1918 + rank))
-                other = experts.Int8Experts(*shard, args.int8_moe, device)
-                del shard
-                ordered = args.ordered_pair
-                extra = {}
-                if args.pair_gdn is not None:
-                    extra["driver"] = pair_probe.fused_pair.load(gdn_910a, args.pair_gdn)
-                combined = getattr(args, "pair_hc", False)
-                if combined:
-                    extra["hc_driver"] = pair_probe.fused_hc.load(hc_910a, args.hc)
-                result["pair"] = pair_probe.verify(
-                    hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered, **extra
-                )
-                # Both modes vote seven times: four block checks, two replay
-                # votes (ordered: route recheck + comparison), then isolation.
-                # Ordered also runs two eager private references per step.
-                reference_sums = 8 * 2 * 4 if ordered else 0
-                # Fused recurrence adds two live pre-commit checks and one
-                # raw-vector vote after both replays.
-                pair_votes = 10 if args.pair_gdn is not None else 7
-                if combined:
-                    pair_votes += 5  # four live HC checks and one joint replay audit
-                if votes != 10 + 8 * pair_votes or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
-                    raise RuntimeError("Unexpected pair votes or Python HCCL submissions")
-            _check_mappings(args.home)
+def _worker(rank, directory, args):
+    with domains(rank, directory, args.home) as (device, reduce, agree):
+        op = experts.Int8Experts(*_shard(args.checkpoint, rank), args.int8_moe, device)
+        timed = getattr(args, "time_joined", False)
+        kwargs = {"comparison": bench.Comparison(device, agree)} if timed else {}
+        result = _check_joined(op, args.hc, rank, reduce, _eager, agree, **kwargs)
+        # Split adds one tail warm-up and recording per shape, never a
+        # Python reduction during a timed replay.
+        if agree.votes != 10 + (bench.EXTRA_VOTES if timed else 0) or reduce.calls != (13 if timed else 9):
+            raise RuntimeError("Incomplete TP8 joined graph checks")
+        if getattr(args, "check_draft_int8", False):
+            from vllm_ascend.models.qwen4_exp import hc_910a
+
+            result["draft"] = draft_probe.verify(hc_910a, rank, op, reduce, _eager, agree)
+            # One prompt vote, then per decode: staging, two route checks,
+            # comparison, final audit, isolation. Two sums per evaluation.
+            if agree.votes != 10 + 1 + 6 * 6 or reduce.calls != 9 + 2 * 2 * 2 + 6 * 2 * 2:
+                raise RuntimeError("Unexpected draft votes or Python HCCL submissions")
+        if getattr(args, "check_pair", False):
+            from vllm_ascend.attention import gdn_910a
+            from vllm_ascend.models.qwen4_exp import hc_910a
+
+            shard = synthetic_shard(TP, torch.Generator(device="cpu").manual_seed(1918 + rank))
+            other = experts.Int8Experts(*shard, args.int8_moe, device)
+            del shard
+            ordered = args.ordered_pair
+            extra = {}
+            if args.pair_gdn is not None:
+                extra["driver"] = pair_probe.fused_pair.load(gdn_910a, args.pair_gdn)
+            combined = getattr(args, "pair_hc", False)
+            if combined:
+                extra["hc_driver"] = pair_probe.fused_hc.load(hc_910a, args.hc)
+            result["pair"] = pair_probe.verify(
+                hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered, **extra
+            )
+            # Both modes vote seven times: four block checks, two replay
+            # votes (ordered: route recheck + comparison), then isolation.
+            # Ordered also runs two eager private references per step.
+            reference_sums = 8 * 2 * 4 if ordered else 0
+            # Fused recurrence adds two live pre-commit checks and one
+            # raw-vector vote after both replays.
+            pair_votes = 10 if args.pair_gdn is not None else 7
+            if combined:
+                pair_votes += 5  # four live HC checks and one joint replay audit
+            if agree.votes != 10 + 8 * pair_votes or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
+                raise RuntimeError("Unexpected pair votes or Python HCCL submissions")
     # Success is only visible after graph, communicator and c10d teardown.
     with (directory / f"rank-{rank}.json").open("x") as file:
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)

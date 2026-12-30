@@ -56,7 +56,41 @@ class _TailRegion(pages._PagedRegion):
         self.result.copy_(self.reduce(shard))
         self.commit(self)
 
-    def checked(self, replay, layer, original, agree, slots, offset, x, b, a, z):
+    def _run(self, replay):
+        for t in (
+            self.physical,
+            *self.inputs[:2],
+            *self.states,
+            self.out,
+            self.window,
+            self.updates,
+            self.core,
+            self.result,
+        ):
+            t.fill_(float("nan"))
+        replay()
+
+    def _replay(self, replay, slots, offset, publish):
+        if publish:
+            self.route(slots, offset, True)
+        self._run(replay)
+        return []
+
+    def _compare(self, refs, expected, prior, pages_after):
+        errors = []
+        for name, ref in refs.items():
+            got = getattr(self, name)
+            if not torch.isfinite(ref.cpu()).all() or not pages._bitwise_equal(got, ref):
+                errors.append(name)
+        # Padding and the unused tail column may contain arbitrary bytes.
+        if not pages._bitwise_equal(self.physical, expected):
+            errors.append("packed window")
+        for i, (value, ref) in enumerate(zip(prior, pages_after, strict=True)):
+            if not pages._bitwise_equal(value, ref):
+                errors.append(f"page {i}")
+        return errors
+
+    def checked(self, replay, layer, original, agree, slots, offset, x, b, a, z, *, record):
         conv, ssm = self.pools
         prior = (conv[slots[0]], *(ssm[i] for i in slots))
         saved = tuple(t.clone() for t in prior)
@@ -76,26 +110,25 @@ class _TailRegion(pages._PagedRegion):
         committed = (expected, *updates.unbind(0), *columns[self.n :])
         refs = {"out": raw, "window": window, "updates": updates, "core": core, "result": output}
         try:
+            # Snapshot before the first warm-up too. It must be read-only,
+            # and a failed recording must not strand any selected page.
+            if replay is None:
+                replay = record(self)
             for publish in (False, True):
-                if publish:
-                    self.route(slots, offset, True)
-                for t in (self.physical, *self.inputs[:2], *self.states, *(getattr(self, k) for k in refs)):
-                    t.fill_(float("nan"))
-                replay()
-                errors = [] if bias is None else ["bias"]
-                for name, ref in refs.items():
-                    got = getattr(self, name)
-                    if not torch.isfinite(ref.cpu()).all() or not pages._bitwise_equal(got, ref):
-                        errors.append(name)
-                # Padding and the unused tail column may contain arbitrary bytes.
-                if not pages._bitwise_equal(self.physical, expected):
-                    errors.append("packed window")
-                for i, (value, ref) in enumerate(zip(prior, committed if publish else saved, strict=True)):
-                    if not pages._bitwise_equal(value, ref):
-                        errors.append(f"page {i}")
+                errors = self._replay(replay, slots, offset, publish)
+                if bias is not None:
+                    errors.append("bias")
+                if not errors:
+                    try:
+                        errors.extend(self._compare(refs, expected, prior, committed if publish else saved))
+                    except (RuntimeError, ValueError) as exc:
+                        # A failed readback after the sum must not skip the
+                        # host vote and leave healthy peers with new pages.
+                        errors.append(f"page readback: {exc}")
                 failures = agree(errors)
                 if failures or errors:
                     raise RuntimeError(f"GDN tail mismatch publish={publish}: {failures or errors}")
+            return replay
         except BaseException:
             for dst, src in zip(prior, saved, strict=True):
                 dst.copy_(src)
@@ -103,6 +136,8 @@ class _TailRegion(pages._PagedRegion):
 
 
 class GdnTail(pages.PagedGdn):
+    region_type = _TailRegion
+
     def __init__(self, gdn, lib, verify, reduce, agree, **kwargs):
         super().__init__(gdn, lib, verify, **kwargs)
         self.reduce, self.agree = reduce, agree
@@ -126,9 +161,7 @@ class GdnTail(pages.PagedGdn):
             proj.forward = partial(self.project, layer, proj.forward)
             stack.callback(delattr, proj, "forward")
 
-    def __call__(self, layer, original, slots, offset, x, b, a, z, core):
-        if self.pending is not None:
-            raise RuntimeError("Unconsumed GDN projection")
+    def _prepare(self, layer, slots, offset, x, b, a, z, core):
         self._validate(layer, slots, offset, x, b, a)
         n = len(x)
         shape = (n, 32 // layer.tp_size, 128)
@@ -139,28 +172,34 @@ class GdnTail(pages.PagedGdn):
             or layer.out_proj.weight.shape != (2048, 4096 // layer.tp_size)
         ):
             raise ValueError("Invalid gated GDN output layout")
-        key = id(layer), n
-        first = key not in self.graphs
-        check = first or self.verify
+        region, replay = self.graphs.get((id(layer), n), (None, None))
+        if region is None:
+            region = self.region_type(self.gdn, layer, x, b, a, self.lib, self.transfer, self.reduce)
+        region.stage(layer, slots, offset, x, b, a, z, replay is not None and not self.verify)
+        return region, replay
+
+    def _record(self, region):
+        return self.stack.enter_context(self.record(region))
+
+    def __call__(self, layer, original, slots, offset, x, b, a, z, core):
+        if self.pending is not None:
+            raise RuntimeError("Unconsumed GDN projection")
         try:
-            if first:
-                region = _TailRegion(self.gdn, layer, x, b, a, self.lib, self.transfer, self.reduce)
-            else:
-                region, replay = self.graphs[key]
-            region.stage(layer, slots, offset, x, b, a, z, not check)
-            if first:
-                replay = self.stack.enter_context(self.record(region))
-            if check:
-                region.checked(replay, layer, original, self.agree, slots, offset, x, b, a, z)
+            region, replay = self._prepare(layer, slots, offset, x, b, a, z, core)
+            first = replay is None
+            if first or self.verify:
+                replay = region.checked(
+                    replay, layer, original, self.agree, slots, offset, x, b, a, z, record=self._record
+                )
                 self.checked += 1
             else:
                 replay()
             core.copy_(region.core)
             self.pending = layer, core, region
             if first:
-                self.graphs[key] = region, replay
+                self.graphs[id(layer), region.n] = region, replay
             self.calls += 1
-            self.rows += n
+            self.rows += region.n
             self.second_column += offset
             self.remaps += int(self.last.get(id(layer), slots) != slots)
             self.last[id(layer)] = slots
@@ -194,7 +233,7 @@ class GdnTail(pages.PagedGdn):
         super().close()
 
 
-def attach(stack, runner, path, verify):
+def attach(stack, runner, path, verify, *, fused_path=None):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.attention import gdn_910a
 
@@ -210,7 +249,20 @@ def attach(stack, runner, path, verify):
     layers = [b.linear_attn for b in runner.get_model().model.layers if getattr(b, "linear_attn", None) is not None]
     if len(layers) != 30 or any(layer.tp_size != tp.world_size for layer in layers):
         raise ValueError("Expected 30 local GDN sites")
+    factory = GdnTail
+    if fused_path is not None:
+        if __package__:
+            from .ri_fused_tail_910a import FusedGdnTail, load
+        else:
+            from ri_fused_tail_910a import FusedGdnTail, load
+        if (
+            not verify
+            or tp.world_size != 8
+            or (runner.speculator is not None and getattr(runner.speculator, "num_speculative_steps", None) != 1)
+        ):
+            raise ValueError("Fused GDN tail requires verified TP8 AR or k=1")
+        factory = partial(FusedGdnTail, driver=load(gdn_910a, fused_path))
     reduce, _, agree = _domain(stack, tp)
-    op = GdnTail(gdn_910a, pages.library(path), verify, reduce, agree)
+    op = factory(gdn_910a, pages.library(path), verify, reduce, agree)
     op.install(stack, layers)
     return op

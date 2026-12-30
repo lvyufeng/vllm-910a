@@ -35,6 +35,12 @@ def add_options(parser):
         help="Join GDN page transfers, gated norm and the TP output sum in one graph",
     )
     group.add_argument(
+        "--ri-fused-gdn-tail",
+        nargs=2,
+        metavar=("PAGES_DSO", "GDN_DSO"),
+        help="TP8 only: record native GDN recurrence inside the paged output graph; requires --check-fast",
+    )
+    group.add_argument(
         "--ri-prompt", action="store_true", help="Run fresh GDN prompts in a 16-row recurrence graph"
     )
     group.add_argument(
@@ -161,6 +167,7 @@ def configuration(args):
         or args.ri_bridge
         or args.tbe_fa is not None
         or args.ri_int8 is not None
+        or args.ri_fused_gdn_tail is not None
         or args.check_segment
         or args.check_pair_cuts
         or args.check_pair_int8
@@ -310,7 +317,28 @@ def configuration(args):
             options["prefill_shapes"] = True
         if args.observe_segment:
             options["segment_drift"] = True
+    if args.ri_fused_gdn_tail is not None:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            options
+            or args.tp_size != 8
+            or not args.check_fast
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError("Use --ri-fused-gdn-tail alone with TP8, --check-fast and unchunked 3..16 row prompts")
+        options["ri_fused_gdn_tail"] = _tail_paths(args.ri_fused_gdn_tail)
     return options
+
+
+def _tail_paths(paths):
+    from pathlib import Path
+
+    if not isinstance(paths, (list, tuple)) or len(paths) != 2 or not all(isinstance(s, str) for s in paths):
+        raise ValueError("Expected a page library and a GDN recording library")
+    pages, gdn = map(Path, paths)
+    if any(p.suffix != ".so" or not p.is_file() for p in (pages, gdn)) or pages.samefile(gdn):
+        raise ValueError("Expected distinct trusted page and GDN .so files")
+    return str(pages.resolve()), str(gdn.resolve())
 
 
 @contextmanager
@@ -511,6 +539,56 @@ def _draft_int8_coverage(stats, prior, report, prompt_rows):
     )
 
 
+def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
+    # Absolute errors are rank-local measurements. Every count is replicated.
+    errors = {"max_abs_raw", "max_abs_prefix"}
+    fields = {
+        "calls",
+        "rows",
+        "verify_calls",
+        "projections",
+        "sites",
+        "graphs",
+        "remaps",
+        "second_column",
+        "prefills",
+        "prefill_rows",
+        "descriptors",
+        "eager_rows",
+        "eager_segments",
+        "replays",
+        "raw_checks",
+    }
+    if set(stats) != fields | errors or any(
+        type(stats[k]) is not int or stats[k] < 0 or stats[k] != baseline.get(k) for k in fields
+    ):
+        return False
+    if any(
+        type(stats[k]) not in (float, int) or not math.isfinite(stats[k]) or stats[k] < prior.get(k, 0)
+        for k in errors
+    ):
+        return False
+    calls, rows = stats["calls"], stats["rows"]
+    added = calls - prior.get("calls", 0)
+    shapes = int(rows < 2 * calls) + int(rows > calls)
+    return (
+        type(prompt_rows) is int
+        and 3 <= prompt_rows <= 16
+        and stats["sites"] == stats["prefills"] - prior.get("prefills", 0) == 30
+        and stats["prefill_rows"] - prior.get("prefill_rows", 0) == 30 * prompt_rows
+        and added % 30 == rows % 30 == 0
+        and added <= stats["rows"] - prior.get("rows", 0) <= 2 * added
+        and 0 <= stats["second_column"] - prior.get("second_column", 0) <= added
+        and 0 <= stats["remaps"] - prior.get("remaps", 0) <= added
+        and stats["graphs"] == 30 * shapes
+        and stats["descriptors"] == 30 * (int(rows < 2 * calls) + 2 * int(rows > calls))
+        and stats["eager_segments"] == stats["verify_calls"] == stats["projections"] == calls
+        and stats["eager_rows"] == rows
+        and stats["replays"] == 2 * calls
+        and stats["raw_checks"] == 2 * rows
+    )
+
+
 def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
@@ -642,6 +720,15 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                     if "draft_calls" not in stats:
                         raise RuntimeError(f"Missing INT8 draft coverage on rank {rank}")
                     _check_int8(stats, prior, verify, rank, draft=True, routes=routes)
+            if name == "ri_fused_gdn_tail" and (
+                verify is not True
+                or tp != 8
+                or len(options) != 1
+                or not _fused_tail_coverage(
+                    stats, reports[0][name], previous[rank][name] if previous else {}, prompt_rows
+                )
+            ):
+                raise RuntimeError(f"Incomplete fused GDN tail coverage on rank {rank}: {stats}")
             if name in ("ri_pages", "ri_gdn_tail") and (
                 stats["sites"] != 30
                 or not 30 <= stats["graphs"] <= 60
@@ -727,6 +814,10 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        if "ri_fused_gdn_tail" in options:
+            if verify is not True or len(options) != 1:
+                raise ValueError("The fused GDN tail requires exclusive verified execution")
+            page_path, gdn_path = _tail_paths(options["ri_fused_gdn_tail"])
         if "ri_joined_bridge" in options:
             mode = options["ri_joined_bridge"][0]
             required = "ri_int8_mtp_routes" if mode == "mtp" else "ri_int8_routes"
@@ -797,10 +888,13 @@ class FastWorker:
                     from ri_prompt_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
-                elif name == "ri_gdn_tail":
+                elif name in ("ri_gdn_tail", "ri_fused_gdn_tail"):
                     from ri_gdn_tail_910a import attach
 
-                    ops[name] = attach(stack, self.model_runner, path, verify)
+                    if name == "ri_fused_gdn_tail":
+                        ops[name] = attach(stack, self.model_runner, page_path, verify, fused_path=gdn_path)
+                    else:
+                        ops[name] = attach(stack, self.model_runner, path, verify)
                 elif name == "ri_pages":
                     from ri_pages_910a import attach
 

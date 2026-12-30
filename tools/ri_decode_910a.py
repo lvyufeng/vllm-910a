@@ -107,9 +107,12 @@ class _Region(_StreamBound):
         gdn, owner = self.gdn, self.layer
         window, y = gdn._conv_output(owner, owner.conv1d, hist, x, len(x))
         args = gdn._prepare_qkv(owner, y, b, a, len(state), len(state) // 2, 128, 128)
-        raw = gdn._ssm_run(state.float().clone(), *args, store_prefix=lambda i, s: self.states[i].copy_(s))
+        raw = self._ssm(state.float().clone(), *args, store_prefix=lambda i, s: self.states[i].copy_(s))
         self.out.copy_(raw)
         self.window.copy_(window[1:])
+
+    def _ssm(self, state, *args, store_prefix):
+        return self.gdn._ssm_run(state, *args, store_prefix=store_prefix)
 
     def reference(self, layer, conv, state, x, b, a, offset, spec):
         # Use current (not staged) inputs and the unmodified state transition.

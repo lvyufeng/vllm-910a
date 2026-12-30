@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic TP8 only: embed the 910A delta rule in an ordered W8A8 pair.
+"""TP8 delta-rule recording and its synthetic ordered W8A8 pair control.
 
 The same kernel has two host entry points. Eager runs use the existing
 controller, while RI retains separate descriptors and state columns. No
@@ -210,26 +210,34 @@ class Recurrence:
 
     def reference(self, state, q, k, v, decay, beta, *, store_prefix):
         initial = state.clone()
-        self.columns = []
+        columns = []
 
         def save(i, column):
-            self.columns.append(column.detach().to("cpu", copy=True))
+            columns.append(column.detach().clone())
             store_prefix(i, column)
 
         raw = self.driver.eager._fuse(state, q, k, v, decay, beta, save)
-        # The final FP16 core can hide a difference in the raw FP32 results.
-        # Also compare the actual operands to catch stale input or gate copies.
-        self.expected = tuple(x.detach().to("cpu", copy=True) for x in (initial, q, k, v, decay, beta, raw))
+        self.expect(initial, (q, k, v, decay, beta), raw, columns)
         self.raw_matches_live = self.raw_matches_live and ordered.segment._bitwise_equal(
             self.live_raw, self.expected[-1]
         )
         return raw
 
+    def expect(self, initial, operands, raw, columns):
+        # FP16 gating and page packing can both hide FP32 differences.
+        if len(columns) != self.n or len(operands) != 5:
+            raise ValueError("Incomplete FP32 GDN reference")
+        self.columns = tuple(t.detach().to("cpu", copy=True) for t in columns)
+        self.expected = tuple(t.detach().to("cpu", copy=True) for t in (initial, *operands, raw))
+
     def audit(self):
-        equal = ordered.segment._bitwise_equal
-        initial, q, k, v, decay, beta, raw = self.expected
         if not self.raw_matches_live:
             return "eager raw output"
+        return self.audit_recording()
+
+    def audit_recording(self):
+        equal = ordered.segment._bitwise_equal
+        initial, q, k, v, decay, beta, raw = self.expected
         if not equal(self.steps[0].source, initial):
             return "initial SSM"
         for i, step in enumerate(self.steps):

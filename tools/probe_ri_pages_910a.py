@@ -51,9 +51,8 @@ def forward(gdn, owner, tensors, slots, resume, *, fresh=False):
     return result
 
 
-@torch.inference_mode()
-def verify(gdn, lib, tp, spec, dim_first, dtype, device, *, factory=PagedGdn, check=True):
-    rng = torch.Generator(device="cpu").manual_seed(36)
+def _case(tp, spec, dim_first, dtype, device, *, seed=36):
+    rng = torch.Generator(device="cpu").manual_seed(seed)
     heads, width = 32 // tp, 8192 // tp
 
     def rand(*shape):
@@ -83,25 +82,35 @@ def verify(gdn, lib, tp, spec, dim_first, dtype, device, *, factory=PagedGdn, ch
         norm=NS(group_size=None, activation="sigmoid", norm_before_gate=True, eps=1e-6, weight=rand(128)),
     )
     reference = NS(**dict(vars(layer), kv_cache=(ref_conv, ref_state)))
+    return raw, layer, expected, reference, inputs
+
+
+def _schedule(spec):
+    # A tail writes only the first column. Reassign its first page to a
+    # fresh prompt and reuse the already recorded two-row graph.
+    for slots, resume, n in (
+        ((5, 2), 1, 2),
+        ((3, 6), 1, 2),
+        ((5, 2), 2, 2),
+        ((3, 6), 1, 2),
+        ((5, 2), 2, 1),
+        ((5,), 1, 3),
+        ((5, 4), 1, 2),
+        ((5, 4), 2, 1),
+    ):
+        if not spec and n != 3:
+            slots, resume, n = slots[:1], 1, 1
+        yield slots, resume, n
+
+
+@torch.inference_mode()
+def verify(gdn, lib, tp, spec, dim_first, dtype, device, *, factory=PagedGdn, check=True):
+    raw, layer, expected, reference, inputs = _case(tp, spec, dim_first, dtype, device)
     op = factory(gdn, lib, verify=check)
     layer._ri_pages_910a = partial(op, layer)
     try:
-        # A tail writes only the first column. Reassign its first page to a
-        # fresh prompt and reuse the already recorded two-row graph.
-        schedule = (
-            ((5, 2), 1, 2),
-            ((3, 6), 1, 2),
-            ((5, 2), 2, 2),
-            ((3, 6), 1, 2),
-            ((5, 2), 2, 1),
-            ((5,), 1, 3),
-            ((5, 4), 1, 2),
-            ((5, 4), 2, 1),
-        )
-        for i, (slots, resume, n) in enumerate(schedule):
+        for i, (slots, resume, n) in enumerate(_schedule(spec)):
             fresh = n == 3
-            if not spec and not fresh:
-                slots, resume, n = slots[:1], 1, 1
             operands = inputs(n)
             target = forward(gdn, reference, operands, slots, resume, fresh=fresh)
             got = forward(gdn, layer, operands, slots, resume, fresh=fresh)
