@@ -84,15 +84,23 @@ class _Moe:
 
 
 @contextmanager
-def _record(rig, region):
+def _record(rig, region, *, before_capture=None):
     region.execution = NS(npu_stream=88)
     region.compute()
+    if before_capture is not None:
+        if rig.corrupt == "warmup_route":
+            region.graph.ids[0, 0] ^= 1
+        before_capture()
     region.capture_stream = NS(npu_stream=95)
     rig.stream.npu_stream = 95
     try:
         region.compute()
     finally:
         rig.stream.npu_stream = 88
+    if rig.corrupt == "capture_error":
+        raise RuntimeError("expert capture failed after private sum")
+    if rig.corrupt == "capture_extent":
+        region.graph.params[0][0] += 1
     # Hold a snapshot of the recorded pointers. Replaying must never consult
     # a later eager call or a new pointer table to obtain the correct result.
     args = tuple(region.expert.pointers)

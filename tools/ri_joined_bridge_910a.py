@@ -131,8 +131,11 @@ class _Site:
                 raise ValueError(f"Existing joined expert override: {attr}")
             setattr(obj, attr, fn)
             stack.callback(delattr, obj, attr)
-        self.reader.join = self._run
-        stack.callback(setattr, self.reader, "join", None)
+        if self.reader.fixed_prompt:
+            self.reader.bind_decode(stack, self.index + 1, self._run)
+        else:
+            self.reader.join = self._run
+            stack.callback(setattr, self.reader, "join", None)
         stack.callback(self._clear)
 
     def _expect(self, phase, n):
@@ -149,6 +152,14 @@ class _Site:
         return True
 
     def _prepare(self, hidden_states):
+        try:
+            return self._prepare_shared(hidden_states)
+        except BaseException:
+            if self.reader.fixed_prompt:
+                self.reader.reject()
+            raise
+
+    def _prepare_shared(self, hidden_states):
         active = self._expect(None, len(hidden_states))
         result = self.prepare(hidden_states)
         if active:
@@ -161,6 +172,21 @@ class _Site:
             self.prepared = result
             self.phase = "routed"
         return result
+
+    def _record_fixed(self, region, staged):
+        # First-use recording itself submits two sums. Fence deferred errors
+        # between them, and again before the ordinary TP comparison.
+        control = self.parent.attention
+        check = partial(self.reader.check_recording, region, staged)
+        guard = partial(control._check, "expert warm-up", check)
+        try:
+            replay = self.parent.stack.enter_context(self.parent.record(region, before_capture=guard))
+        except Exception as exc:
+            if control.closed:
+                raise
+            control._reject("expert recording", exc)
+        control._check("expert capture", check)
+        return replay
 
     def _run(self, graph, x, reference):
         self._expect("routed", len(x))
@@ -189,7 +215,13 @@ class _Site:
             if region.graph is not graph:
                 raise RuntimeError("Joined expert graph changed")
         region.stage(receiver, shared, hidden, injection)
-        if first:
+        if self.reader.fixed_prompt:
+            if parent.attention is None or self.reader.site != self.index + 1:
+                raise RuntimeError("Missing fixed INT8 attention owner or wrong site")
+            staged = self.reader.before_sum(region, first)
+            if first:
+                replay = self._record_fixed(region, staged)
+        elif first:
             replay = parent.stack.enter_context(parent.record(region))
         if reference is not None:
             region.check_join(replay, self.merge, self.reduce, parent.agree, shared, reference, hidden, injection)
@@ -286,6 +318,22 @@ class JoinedBridge(native.FusedBridge):
         stats = super().stats()
         if self.joins != stats["calls"] or any(s.phase is not None for s in self.sites):
             raise RuntimeError("Incomplete joined expert handoff")
+        if any(site.reader.fixed_prompt for site in self.sites):
+            for i, site in enumerate(self.sites):
+                reader = site.reader
+                if (
+                    not reader.fixed_prompt
+                    or reader.closed
+                    or reader.join is None
+                    or reader.preflights != self.counts[i, 1] + self.counts[i, 2]
+                    or reader.transitions != self.prompts[i]
+                    or reader.prompt_replays != self.prompts[i]
+                ):
+                    raise RuntimeError("Incomplete fixed INT8 to joined decode transition")
+            stats.update(
+                route_preflights=sum(s.reader.preflights for s in self.sites),
+                prompt_transitions=sum(s.reader.transitions for s in self.sites),
+            )
         return dict(stats, joined=self.joins, handoff_checks=self.handoff_checks)
 
 

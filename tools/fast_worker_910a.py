@@ -10,6 +10,7 @@ from functools import partial
 
 _TP4_INT8 = "ri_int8_tp4_prompt_routes"
 _FIXED_INT8 = {"ri_int8_prompt_routes": False, "ri_int8_mtp_prompt_routes": True, _TP4_INT8: False}
+_FIXED_CHAIN = {"ri_joined_bridge", "ri_join_attention", "ri_fused_gdn_tail"}
 _INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes", *_FIXED_INT8}
 _ORDERED_PAIRS = {"ordered_pair_int8", "native_pair_int8"}
 _INT8_PAIRS = {"pair_int8", *_ORDERED_PAIRS}
@@ -118,7 +119,7 @@ def add_options(parser):
     group.add_argument(
         "--ri-int8-prompt",
         action="store_true",
-        help="Use one TP8 INT8 expert grid for 3..16 prompt rows; requires verified device routes",
+        help="Use one TP8 INT8 grid per expert layer for 3..16 prompt rows, alone or with checked GDN/HC and joined experts",
     )
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
     group.add_argument(
@@ -396,9 +397,13 @@ def configuration(args):
     if args.ri_int8_prompt:
         reader = "ri_int8_mtp_routes" if args.mtp else "ri_int8_routes"
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
-        if set(options) - {reader, "ri_prompt"} or any(len(p) < 3 for p in prompts):
-            raise ValueError("Use fixed INT8 prompts with 3..16 rows and no other hooks except AR --ri-prompt")
-        options["ri_int8_mtp_prompt_routes" if args.mtp else "ri_int8_prompt_routes"] = options.pop(reader)
+        fixed = "ri_int8_mtp_prompt_routes" if args.mtp else "ri_int8_prompt_routes"
+        options[fixed] = options.pop(reader)
+        keys = set(options) | ({"ri_join_attention"} if args.ri_join_attention else set())
+        if not _fixed_options(keys, fixed) or any(len(p) < 3 for p in prompts):
+            raise ValueError(
+                "Use 3..16 row INT8 prompts alone, with AR --ri-prompt, or with the full joined GDN/HC path"
+            )
     if args.check_mtp_handoff is not None:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         if (
@@ -419,6 +424,23 @@ def configuration(args):
     return options
 
 
+def _fixed_options(keys, name):
+    if keys == {name}:
+        return True
+    if name == _TP4_INT8:
+        return False
+    if not _FIXED_INT8[name] and keys == {name, "ri_prompt"}:
+        return True
+    return keys - {"ri_qsa"} == _FIXED_CHAIN | {name}
+
+
+def _joined_reader(keys, draft):
+    fixed = "ri_int8_mtp_prompt_routes" if draft else "ri_int8_prompt_routes"
+    if fixed in keys:
+        return fixed
+    return "ri_int8_mtp_routes" if draft else "ri_int8_routes"
+
+
 def _attention_options(options, verify, draft):
     from pathlib import Path
 
@@ -430,7 +452,8 @@ def _attention_options(options, verify, draft):
     if chain:
         expected.add("ri_fused_gdn_tail")
     if source == "ri_joined_bridge":
-        expected.add("ri_int8_mtp_routes" if draft else "ri_int8_routes")
+        reader = _joined_reader(options, draft)
+        expected.add(reader)
     bridge = options[source]
     if (
         not isinstance(bridge, (tuple, list))
@@ -445,7 +468,7 @@ def _attention_options(options, verify, draft):
         raise ValueError("Conflicting attention/HC replay options or mismatched mode")
     libs = ()
     if source == "ri_joined_bridge":
-        libs = options["ri_int8_mtp_routes" if draft else "ri_int8_routes"]
+        libs = options[reader]
         if (
             not isinstance(libs, (tuple, list))
             or len(libs) != 2
@@ -772,13 +795,38 @@ def _fused_coverage(stats, baseline, prior, verify):
 
 
 def _joined_coverage(stats, report, draft):
-    experts = report.get("ri_int8_mtp_routes" if draft else "ri_int8_routes")
+    reader = _joined_reader(report, draft)
+    experts = report.get(reader)
     if not experts or stats.get("joined") != stats["calls"] or stats.get("handoff_checks") != stats["calls"]:
         return False
     # All target layers see the same decode rows, except layer zero keeps
     # its own graph before PLE. Each request also supplies a full prompt.
     prompts = stats["prefills"] // stats["sites"]
     target = stats["calls"] - stats["draft_calls"]
+    if reader in _FIXED_INT8:
+        # Count logical 1/2-row launches, never infer them from 16-row
+        # capacity or equate target and proposal progress. Layer 0 feeds PLE.
+        if (
+            not _fixed_options(set(report), reader)
+            or type(stats.get("route_preflights")) is not int
+            or stats["route_preflights"] != stats["calls"]
+            or type(stats.get("prompt_transitions")) is not int
+            or stats["prompt_transitions"] != stats["prefills"]
+        ):
+            return False
+        for prefix, sites in (("", 39), ("draft_", int(draft))):
+            if not sites:
+                continue
+            shapes = experts.get(prefix + "expert_shapes")
+            if not isinstance(shapes, dict):
+                return False
+            calls = stats["draft_calls"] if prefix else target
+            rows = stats["draft_rows"] if prefix else stats["rows"] - stats["draft_rows"]
+            for n, expected in (("1", 2 * calls - rows), ("2", rows - calls)):
+                if shapes.get(n, 0) * sites != expected * (1 if prefix else 40):
+                    return False
+    elif "route_preflights" in stats or "prompt_transitions" in stats:
+        return False
     return experts["calls"] == (prompts + target // 39) * 40 and experts.get("draft_calls", 0) == (
         prompts + stats["draft_calls"] if draft else 0
     )
@@ -1176,7 +1224,7 @@ def _validate_paths(reports, tp, options, verify, previous, prompt_rows, output_
                 if name in _FIXED_INT8 and (
                     verify is not True
                     or not _fixed_int8_coverage(stats, prior, prompt_rows, _FIXED_INT8[name])
-                    or (set(report) != {name} and (_FIXED_INT8[name] or set(report) != {name, "ri_prompt"}))
+                    or not _fixed_options(set(report), name)
                     or (
                         "ri_prompt" in report
                         and report["ri_prompt"].get("shapes")
@@ -1298,7 +1346,7 @@ class FastWorker:
             paths = options[name]
             if (
                 verify is not True
-                or (set(options) != {name} and (_FIXED_INT8[name] or set(options) != {name, "ri_prompt"}))
+                or not _fixed_options(set(options), name)
                 or ("ri_prompt" in options and options["ri_prompt"] is not True)
                 or not isinstance(paths, (tuple, list))
                 or len(paths) != 2
@@ -1317,7 +1365,7 @@ class FastWorker:
             page_path, gdn_path = _tail_paths(options["ri_fused_gdn_tail"])
         if "ri_joined_bridge" in options:
             mode = options["ri_joined_bridge"][0]
-            required = "ri_int8_mtp_routes" if mode == "mtp" else "ri_int8_routes"
+            required = _joined_reader(options, mode == "mtp")
             if required not in options or not verify:
                 raise ValueError("Joined bridge requires matching INT8 device routes and --check-fast")
         if {"segment", "pair_cuts", "ordered_segment", "draft_suffix"} & options.keys() and (

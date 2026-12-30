@@ -265,7 +265,7 @@ def test_config_and_partial_install_rejected(monkeypatch, tmp_path):
             ri_gdn=True,
             ri_gdn_tail=str(lab.lib_paths[0]),
             ri_pages=str(lab.lib_paths[0]),
-            ri_int8_prompt=True,
+            ri_prompt=True,
         ).items():
             with pytest.raises(ValueError):
                 fast.configuration(NS(**dict(vars(args), **{k: v})))

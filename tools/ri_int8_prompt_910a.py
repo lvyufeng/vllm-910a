@@ -210,6 +210,85 @@ class FixedPromptExpert(ri.ExpertReplay):
         self.shapes = Counter()
         self.prompt_replays = self.tail_checks = self.changes = 0
         self.previous = None
+        self._joined = self._dispatch = None
+        self.preflights = self.transitions = 0
+
+    def bind_decode(self, stack, site, callback):
+        # Only sites 1..39 and draft 40 feed the delayed HC bridge. Position
+        # zero, before PLE, must retain the original local-only reader.
+        if (
+            self.site != site
+            or not 1 <= site <= 40
+            or self.width != 64
+            or self.join is not None
+            or self.calls
+            or self.closed
+            or self.graphs
+        ):
+            raise ValueError("Expected a fresh fixed-grid TP8 reader at the matching joined site")
+        self.join = self._joined = callback
+        stack.callback(setattr, self, "join", None)
+        stack.callback(setattr, self, "_joined", None)
+
+    def before_sum(self, region, first):
+        # Called only after staging BOTH the reader and the shared/HC part.
+        # A local validation failure up to this point sends None at the
+        # same rendezvous. Never wait for the post-replay vote instead.
+        graph = region.graph
+        n = graph.n
+        x, weights, ids = self._dispatch
+        grid = self.graphs[CAPACITY]
+        grid.check_storage()
+        graph.check_storage()
+        _check_extent(grid.params, self.previous, self.op.device, self.width)
+        _check_extent(graph.params, n, self.op.device, self.width)
+        if (
+            n != len(x)
+            or self.join is not self._joined
+            or graph.join is not self._joined
+            or first != (n not in self.graphs)
+            or not all(
+                ri._bitwise_equal(got, want)
+                for got, want in ((graph.x, x), (graph.ids, ids), (graph.weights, weights.half()))
+            )
+        ):
+            raise RuntimeError("Changed joined INT8 decode input or graph owner")
+        # Only the four immutable packed weights may be shared with the grid.
+        decode = (*region.expert.args[:3], *region.expert.args[7:], *graph.scratch)
+        if {t.data_ptr() for t in decode} & {t.data_ptr() for t in grid.tensors}:
+            raise RuntimeError("Fixed INT8 prompt and joined decode buffers overlap")
+        staged = tuple(t.detach().to("cpu", copy=True) for t in (graph.ids, graph.weights))
+        tag = (
+            self.site,
+            self.calls + 1,
+            n,
+            "joined",
+            first,
+            self.prompt_replays,
+            self.previous,
+            staged[0].tolist(),
+            staged[1].view(torch.int16).tolist(),
+        )
+        # Mark this rendezvous as spent *before* voting. Even disagreement
+        # must not trigger a second, unmatched all_gather in the error path.
+        self._dispatch = None
+        if not self.vote(tag):
+            raise RuntimeError("Peer rejected joined INT8 staging or disagreed on layer/rows/routes")
+        self.preflights += 1
+        self.transitions = self.prompt_replays
+        return staged
+
+    def check_recording(self, region, staged):
+        # Neither warm-up nor capture may change the routes or extents.
+        commands = region.expert
+        commands.check_storage()
+        graph = region.graph
+        _check_extent(graph.params, graph.n, self.op.device, self.width)
+        if tuple(commands.pointers) != tuple(t.data_ptr() for t in commands.args) or not all(
+            ri._bitwise_equal(t, ref) for t, ref in zip((graph.ids, graph.weights), staged, strict=True)
+        ):
+            raise RuntimeError("Changed joined INT8 recording operands")
+        return self.site, graph.n, self.preflights
 
     def _prompt(self, x, weights, ids):
         ri._need_task_queue()
@@ -250,12 +329,13 @@ class FixedPromptExpert(ri.ExpertReplay):
             self.close()
 
     def __call__(self, x, topk_weights, topk_ids):
-        # No collective inside the local op. Rendezvous on *all* lengths
-        # before any peer can proceed into the upstream TP reduction.
+        # Prompts and standalone decodes vote after the local op. Joined
+        # decode contains collectives, so its vote moves inside before_sum.
         if self.closed:
             raise RuntimeError("Inactive fixed INT8 expert")
+        joined = False
         try:
-            if not self.verify or self.join is not None or not self.routes.fixed_prompt:
+            if not self.verify or self.join is not self._joined or not self.routes.fixed_prompt:
                 raise RuntimeError("Inactive or conflicting fixed INT8 expert")
             if x.ndim != 2 or not 1 <= len(x) <= CAPACITY:
                 raise ValueError("Expected 1..16 fixed INT8 rows")
@@ -264,8 +344,21 @@ class FixedPromptExpert(ri.ExpertReplay):
                 raise RuntimeError("Changed fixed INT8 expert width or workspace")
             if n in self.op.params:
                 _check_extent(self.op.params[n], n, self.op.device, self.width)
+            if self._joined is not None:
+                if n > 2 and self.transitions != self.prompt_replays:
+                    raise RuntimeError("Unconsumed fixed INT8 prompt")
+                if n <= 2:
+                    if not self.prompt_replays or self._dispatch is not None:
+                        raise RuntimeError("Missing prompt or overlapping joined INT8 dispatch")
+                    joined = True
+                    self._dispatch = (x, topk_weights, topk_ids)
             run = self._prompt if n > 2 else super().__call__
             result = run(x, topk_weights, topk_ids)
+            if joined:
+                if self._dispatch is not None:
+                    raise RuntimeError("Missing joined INT8 preflight")
+                self.shapes[n] += 1
+                return result
             # Same logical routes on all shards, including the bit pattern
             # after narrowing. Never include routing data in errors or stats.
             tag = (
@@ -276,7 +369,11 @@ class FixedPromptExpert(ri.ExpertReplay):
                 topk_weights.half().cpu().view(torch.int16).tolist(),
             )
         except BaseException:
-            self.reject()
+            if joined and self._dispatch is None:
+                self.close()
+            else:
+                self._dispatch = None
+                self.reject()
             raise
         try:
             if not self.vote(tag):

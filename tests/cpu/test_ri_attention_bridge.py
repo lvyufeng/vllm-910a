@@ -82,6 +82,8 @@ class _Experts(_Runner):
 
 
 class Lab:
+    fixed = False
+
     def __init__(self, patch, stack, root, size=8, mtp=True, *, join=False, rank=0, reduce=None, agree=None):
         self.tp = NS(world_size=size, rank_in_group=rank, device_communicator=NS())
         self.join, self.mtp = join, mtp
@@ -125,8 +127,9 @@ class Lab:
                 agree or (lambda tag: dict.fromkeys(range(size), tag) if tag else {}),
             )
 
-        def pack(scope, runner, e, h, verify, *, device_routes):
+        def pack(scope, runner, e, h, verify, *, device_routes, fixed_prompt=False):
             assert join and runner is self.runner and verify and device_routes
+            assert fixed_prompt == self.fixed
             scope.callback(self.events.append, "readers")
             return int8._Speculative(self.target, self.draft) if mtp else self.target
 
@@ -148,15 +151,18 @@ class Lab:
         patch.setattr(attention.native.bridge.segment, "_domain", domain)
         stack.callback(self.worker.release_fast_910a)
 
+    def _reader(self, i, bank):
+        op = FakeExperts()
+        op.lib, op.stream, op.routes = self.rig.moe, self.rig.stream, bank
+        return int8.ExpertReplay(op, True, routes=bank, record=_live)
+
     def _model(self, stack, indices):
         live = NS(graphs=[], hooks=[], closed=False)
-        bank = int8.DeviceRoutes(torch.device("cpu"), record=_record_guard)
+        bank = int8.DeviceRoutes(torch.device("cpu"), record=_record_guard, fixed_prompt=self.fixed)
         stack.callback(bank.close)
         blocks = []
         for i in indices:
-            op = FakeExperts()
-            op.lib, op.stream, op.routes = self.rig.moe, self.rig.stream, bank
-            reader = int8.ExpertReplay(op, True, routes=bank, record=_live)
+            reader = self._reader(i, bank)
             stack.callback(reader.close)
             owner = _Experts(self, i, reader)
             self.ctx.no_compile_layers[str(i)] = owner
