@@ -183,12 +183,13 @@ def _measure(first, other, *, labels=_LABELS, start=4):
     return changed
 
 
-def _observe(region, replay, expected, *, measure=_measure):
+def _observe(region, replay, expected, *, measure=_measure, reference=None):
     # Compare the same staged inputs, without reading or rewriting live history
     # between replays. Snapshot before reusing buffers.
     live = _snapshot(expected)
-    eager = _snapshot(region.evaluate())
-    eager_again = _snapshot(region.evaluate())
+    evaluate = region.evaluate if reference is None else reference
+    eager = _snapshot(evaluate())
+    eager_again = _snapshot(evaluate())
     region.poison()
     replay()
     recorded = _snapshot(region.outputs)
@@ -215,11 +216,11 @@ def _accumulate(drift, measurements):
                 counts[component] = counts.get(component, 0) + 1
 
 
-def _check_private(region, replay, expected, agree, *, measure=_measure):
+def _check_private(region, replay, expected, agree, *, measure=_measure, reference=None):
     # The two upstream comparisons never qualify a replacement. Signal bad
     # samples after all device work so peers stop at the same boundary.
     try:
-        measurements = _observe(region, replay, expected, measure=measure)
+        measurements = _observe(region, replay, expected, measure=measure, reference=reference)
     except _InvalidSample as exc:
         measurements = None
         local = {"invalid": str(exc)}
@@ -266,6 +267,9 @@ class SegmentCheck:
     def _live(self, region, index, original, kwargs):
         return original(**kwargs)
 
+    def _check_ordered(self, region, replay, expected):
+        _accumulate(self.drift, _check_private(region, replay, expected, self.agree))
+
     def enter(self, original, **kwargs):
         if self.closed or self.pending is not None:
             raise RuntimeError("Inactive or reentrant segment verification")
@@ -311,7 +315,7 @@ class SegmentCheck:
             replay = self.stack.enter_context(self.record(region))
         expected = [(*triple, *step[3]) for triple, step in zip((boundary, result), steps, strict=True)]
         if self.ordered:
-            _accumulate(self.drift, _check_private(region, replay, expected, self.agree))
+            self._check_ordered(region, replay, expected)
         elif self.observe:
             _accumulate(self.drift, _observe(region, replay, expected))
         else:
@@ -460,7 +464,7 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8
     blocks = core.layers[4], core.layers[5]
     hooks = None
     if live_int8 is not None:
-        if not cuts or observe or ordered or tp.world_size != 8:
+        if cuts == ordered or observe or tp.world_size != 8:
             raise ValueError("Only the TP8 INT8 pair comparison accepts expert hooks")
         if __package__:
             from .ri_pair_int8_910a import Int8Check, checked_hooks
@@ -480,6 +484,13 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8
             from ri_pair_cuts_910a import CutCheck, cut_block
         checker = CutCheck if hooks is None else partial(Int8Check, hooks=hooks)
         execute = partial(cut_block, hc_910a, gdn)
+    elif ordered and hooks is not None:
+        if __package__:
+            from .ri_ordered_pair_910a import OrderedInt8Check, ordered_pair_executor
+        else:
+            from ri_ordered_pair_910a import OrderedInt8Check, ordered_pair_executor
+        checker = partial(OrderedInt8Check, hooks=hooks)
+        execute = ordered_pair_executor(blocks, hc_910a, gdn)
     elif ordered:
         if __package__:
             from .ri_order_910a import ordered_executor

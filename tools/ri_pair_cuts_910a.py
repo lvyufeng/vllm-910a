@@ -76,9 +76,8 @@ class _Sample:
             "shared": 2048,
             "routed": 2048,
         }
-        # Only these eight tensors become additional graph inputs. References
-        # are separate and never included in the recording, even at warm-up.
-        self.products = {k: x.new_empty((len(x), w)) for k, w in widths.items()}
+        # A recomputed value is reference-only, never a graph input.
+        self.products = {k: x.new_empty((len(x), w)) for k, w in widths.items() if k not in self.internal}
         self.refs = {}
         self.seen = set()
         self.frozen = 0
@@ -87,12 +86,12 @@ class _Sample:
         if name in self.seen or not torch.is_tensor(value):
             raise RuntimeError(f"Missing or repeated pair observation: {name}")
         self.seen.add(name)
+        if name.endswith(".down"):
+            if value.ndim != 2 or value.shape[1] != 272:
+                raise ValueError("Expected 12 unused HC alignment lanes")
+            value = value[:, :260]
         if name in self.products:
             dst = self.products[name]
-            if name.endswith(".down"):
-                if value.shape != (len(dst), 272):
-                    raise ValueError("Expected 12 unused HC alignment lanes")
-                value = value[:, :260]
             if value.shape != dst.shape or value.dtype != dst.dtype or value.device != dst.device:
                 raise ValueError(f"Unexpected {name} layout: {value.shape}, {value.dtype}")
             dst.copy_(value)
@@ -173,27 +172,34 @@ class _CutPair(segment._Pair):
     def _execute(self, block, pending, history, state, sample):
         return self.execute(block, pending, history, state, self.reduce, sample.products)
 
-    def evaluate(self):
+    def evaluate(self, *, execute=None):
+        execute = self._execute if execute is None else execute
         pending = self.inputs[:3]
         outputs = []
         for index, (block, sample) in enumerate(zip(self.blocks, self.samples, strict=True)):
             history, state = self.inputs[3 + 2 * index : 5 + 2 * index]
-            pending, other = self._execute(block, pending, history, state, sample)
+            pending, other = execute(block, pending, history, state, sample)
             # Never poison the tensors that are reused as recorded inputs.
             count = len(sample.internal)
             values = (*other[:count], *pending, *other[count:])
             outputs.append(tuple(t.contiguous().clone() for t in values))
         return outputs
 
-    def compare(self, expected):
+    def references(self, expected):
         refs = []
         for sample, layer in zip(self.samples, expected, strict=True):
             refs.append((*(sample.refs[name] for name in sample.internal), *layer))
-        errors = super().compare(refs)
+        return refs
+
+    def credit(self, expected, replays):
+        self.checked += replays
+        self.internal_checks += replays * sum(len(s.refs) for s in self.samples)
+        self.state_checks += replays * sum(len(layer) - 4 for layer in expected)
+
+    def compare(self, expected):
+        errors = super().compare(self.references(expected))
         if not errors:
-            self.checked += 1
-            self.internal_checks += sum(len(s.refs) for s in self.samples)
-            self.state_checks += sum(len(layer) - 4 for layer in expected)
+            self.credit(expected, 1)
         return errors
 
 

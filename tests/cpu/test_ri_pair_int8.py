@@ -258,16 +258,21 @@ def test_private_and_shared_metadata_rebinding_rejected(lab, fault):
 
 
 @pytest.mark.parametrize("draft", [False, True])
-def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkeypatch, draft):
+@pytest.mark.parametrize("ordered", [False, True])
+def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkeypatch, draft, ordered):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     paths = [tmp_path / k for k in ("expert.so", "head.so")]
     for file in paths:
         file.touch()
-    args = options("--check-pair-int8", "--check-fast", "--ri-int8", *map(str, paths), "--ri-device-routes")
+    flag = "--check-ordered-pair-int8" if ordered else "--check-pair-int8"
+    key = "ordered_pair_int8" if ordered else "pair_int8"
+    args = options(flag, "--check-fast", "--ri-int8", *map(str, paths), "--ri-device-routes")
     args.interleave_ids, args.mtp = [1, 2, 3], draft
     name = "ri_int8_mtp_routes" if draft else "ri_int8_routes"
     config = fast.configuration(args)
-    assert config == {name: tuple(map(str, paths)), "pair_int8": name}
+    assert config == {name: tuple(map(str, paths)), key: name}
+    with pytest.raises(ValueError, match="one INT8 pair"):
+        fast.configuration(NS(**dict(vars(args), check_ordered_pair_int8=True, check_pair_int8=True)))
     for k, value in dict(
         ri_device_routes=False,
         check_fast=False,
@@ -280,7 +285,7 @@ def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkey
     ).items():
         with pytest.raises(ValueError):
             fast.configuration(NS(**dict(vars(args), **{k: value})))
-    for invalid in ({"pair_int8": name}, dict(config, ri_qsa=True)):
+    for invalid in ({key: name}, dict(config, ri_qsa=True), dict(config, pair_int8=name, ordered_pair_int8=name)):
         with pytest.raises(ValueError, match="INT8 pair"):
             fast.FastWorker().install_fast_910a(invalid, True)
     with pytest.raises(ValueError, match="INT8 pair"):
@@ -295,8 +300,8 @@ def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkey
         stack.callback(history.append, "expert")
         return NS(target=target) if draft else target
 
-    def attach(stack, runner, cuts, live_int8):
-        assert cuts and live_int8 is target
+    def attach(stack, runner, live_int8, **mode):
+        assert mode == ({"ordered": True} if ordered else {"cuts": True}) and live_int8 is target
         stack.callback(history.append, "pair")
         return object()
 
@@ -321,6 +326,12 @@ def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkey
         route_snapshots=8,
         routed_checks=16,
     )
+    if ordered:
+        drift = {
+            k: dict(changed=0, max_abs=0.0, components={})
+            for k in ("live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri")
+        }
+        stats.update(frozen=0, internal_checks=288, eager_experts=16, drift=drift)
     experts = {}
     for p, count in (("", 40), ("draft_", 1)):
         if p and not draft:
@@ -345,9 +356,20 @@ def test_pair_requires_checked_device_routes_and_exact_coverage(tmp_path, monkey
         experts.update({p + k: v for k, v in values.items()})
 
     def check(report):
-        fast.validate_reports([(i, {name: experts, "pair_int8": report}) for i in range(8)], 8, config, True)
+        fast.validate_reports([(i, {name: experts, key: report}) for i in range(8)], 8, config, True)
 
     check(stats)
     for k in ("frozen", "replays", "route_snapshots", "internal_checks", "state_checks", "routed_checks"):
         with pytest.raises(RuntimeError, match="comparison"):
             check(dict(stats, **{k: stats[k] - 1}))
+    if ordered:
+        with pytest.raises(RuntimeError, match="comparison"):
+            check(dict(stats, eager_experts=15))
+        change = dict(changed=1, max_abs=0.001, components={"4.attn.down": 1})
+        different = dict(stats, drift=dict(drift, live_eager=change, live_ri=change))
+        # Only the two observations against live vLLM can differ by rank.
+        replies = [(i, {name: experts, key: different if i == 3 else stats}) for i in range(8)]
+        fast.validate_reports(replies, 8, config, True)
+        for k in ("live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri"):
+            with pytest.raises(RuntimeError, match="coverage"):
+                check(dict(stats, drift=dict(drift, **{k: change})))

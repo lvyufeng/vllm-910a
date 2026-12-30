@@ -310,8 +310,12 @@ def test_private_sum_abi_stream_error_and_cleanup(tmp_path, monkeypatch):
         probe._PrivateSum(tmp_path, store, 7, device)
 
 
-@pytest.mark.parametrize("fault", [None, "domain", "sum", "expert", "votes", "destroy"])
-def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(
+    "fault,ordered",
+    [(f, None) for f in (None, "domain", "sum", "expert", "votes", "destroy")]
+    + [(f, mode) for mode in (False, True) for f in (None, "pair-sums", "pair-votes")],
+)
+def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, fault, ordered):
     # Run the unmodified worker orchestration, not the NPU operations themselves.
     trace = []
     output = tmp_path / "rank-5.json"
@@ -346,7 +350,7 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
         reduce.calls = 5
 
     def joined(op, hc_path, rank, reduce, eager, agree):
-        assert op[:3] == ("checkpoint", 5, "moe") and rank == 5
+        assert op[:3] == (args.checkpoint, 5, "moe") and rank == 5
         if fault == "expert":
             raise RuntimeError("expert")
         for _ in range(9 if fault == "votes" else 10):
@@ -358,7 +362,23 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     monkeypatch.setattr(probe, "_check_sums", sums)
     monkeypatch.setattr(probe, "_check_joined", joined)
     args = NS(home=tmp_path, checkpoint="checkpoint", layer=3, int8_moe="moe", hc="hc")
-    with pytest.raises(RuntimeError, match="Incomplete" if fault == "votes" else fault) if fault else nullcontext():
+    if ordered is not None:
+        args.check_pair, args.ordered_pair, args.layer, args.checkpoint = True, ordered, None, None
+        monkeypatch.setitem(sys.modules, "vllm_ascend.attention", NS(gdn_910a="gdn"))
+        monkeypatch.setitem(sys.modules, "vllm_ascend.models.qwen4_exp", NS(hc_910a="hc"))
+        monkeypatch.setattr(probe, "synthetic_shard", lambda tp, generator: ("second", 5))
+
+        def pair(hc, gdn, rank, ops, reduce, eager, agree, *, ordered):
+            assert (hc, gdn, rank, ordered) == ("hc", "gdn", 5, args.ordered_pair)
+            assert ops[0][0] is None and ops[1][0] == "second"
+            for _ in range(56 - int(fault == "pair-votes")):
+                assert not agree([])
+            reduce.calls += (80 if ordered else 16) - int(fault == "pair-sums")
+            return probe.pair_probe.ORDERED_EXPECTED if ordered else probe.pair_probe.EXPECTED
+
+        monkeypatch.setattr(probe.pair_probe, "verify", pair)
+    pattern = {"votes": "Incomplete", "pair-votes": "Unexpected pair", "pair-sums": "Unexpected pair"}
+    with pytest.raises(RuntimeError, match=pattern.get(fault, fault)) if fault else nullcontext():
         probe._worker(5, tmp_path, args)
     assert trace[:4] == [5, "check", "hccl", "warm"]
     assert trace[-1] == "group closed"
@@ -367,7 +387,10 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     if fault:
         assert not output.exists()
     else:
-        assert json.loads(output.read_bytes())["rank"] == 5
+        result = json.loads(output.read_bytes())
+        assert result["rank"] == 5
+        if ordered is not None:
+            assert result["pair"]["frozen"] == (0 if ordered else 112)
 
 
 @pytest.fixture

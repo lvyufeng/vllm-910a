@@ -15,8 +15,12 @@ from tools import probe_ri_joined_tp8_910a as joined
 from tools import probe_ri_pair_tp8_910a as probe
 
 
-@pytest.mark.parametrize("fault", [None, "routed", "ssm1", "page", "route", "injection", "peer", "coverage"])
-def test_checked_pair_replays_with_disposable_readers(monkeypatch, fault):
+@pytest.mark.parametrize(
+    "ordered,fault",
+    [(False, f) for f in (None, "routed", "ssm1", "page", "route", "injection", "peer", "coverage")]
+    + [(True, f) for f in (None, "qkvz", "shared", "ssm1", "oracle", "snapshot", "weights", "live")],
+)
+def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, fault):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     stream = NS(npu_stream=70)
     npu = NS(
@@ -29,10 +33,36 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, fault):
     monkeypatch.setattr(probe.pair.int8, "_record", _record_guard)
     monkeypatch.setattr(probe.pair.int8.ExpertReplay, "_record", staticmethod(_live))
     readers = []
+    regions = []
+    sample_type = probe.ordered_pair._Sample
+    if fault == "snapshot":
+        snapshot = sample_type.snapshot
+
+        def corrupt(sample, hook, before):
+            snapshot(sample, hook, before)
+            sample.command.ids[0, 0] = 256
+
+        monkeypatch.setattr(sample_type, "snapshot", corrupt)
+    if fault == "oracle":
+        eager = sample_type.eager
+        monkeypatch.setattr(sample_type, "eager", lambda self, x: eager(self, x).add_(1))
+    if fault == "live":
+        forward = probe._Shared.forward
+        monkeypatch.setattr(probe._Shared, "forward", lambda self, x: forward(self, x).add_(0.25))
 
     @contextmanager
     def record(region):
+        regions.append(region)
         readers.extend(b.mlp.experts.routed_experts.quant_method.apply.graph for b in region.blocks)
+        if ordered:
+            for sample in region.samples:
+                assert not sample.products and len(sample.refs) == 18
+                cmd = sample.command
+                assert sample.oracle.params is not cmd.graph.op.params
+                assert sample.oracle.packed is cmd.graph.op.packed
+                for name, buf in zip(("xz", "sx", "act", "az", "sa"), cmd.scratch, strict=True):
+                    tensors = (getattr(sample.oracle, name), getattr(cmd.graph.op, name), buf)
+                    assert len({t.data_ptr() for t in tensors}) == 3
         with _record(stream, region, fault) as replay:
 
             def run():
@@ -47,6 +77,9 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, fault):
                     region.blocks[1].mlp.last[0].zero_()
                 if fault == "injection":
                     region.blocks[0].attn_hyper_connection.input_mix_weight_down_block_inject.injection.zero_()
+                if fault == "weights":
+                    module = region.blocks[1].mlp.shared_expert.gate_up_proj
+                    module.weight = module.weight.clone()
 
             yield run
 
@@ -60,16 +93,35 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, fault):
         return {5: ["isolation"]} if fault == "peer" and len(votes) == 7 else {}
 
     def verify():
-        return probe.verify(hc, gdn, 3, ops, lambda x: x * 8, lambda x: x.mul_(8), agree)
+        return probe.verify(hc, gdn, 3, ops, lambda x: x * 8, lambda x: x.mul_(8), agree, ordered=ordered)
 
     if fault:
         if fault == "coverage":
             monkeypatch.setattr(probe, "_STEPS", probe._STEPS[:-1])
-        with pytest.raises(RuntimeError, match="isolation|differs from eager|Incomplete two-block"):
+        pattern = (
+            {
+                "qkvz": "ri_repeat.*5.qkvz",
+                "shared": "ri_repeat.*5.shared",
+                "ssm1": "ri_repeat.*5.ssm1",
+                "oracle": "eager_ri.*4.routed",
+                "snapshot": "Ordered pair staging failed",
+                "weights": "weight storage changed",
+                "live": "synthetic reference changed.*4.shared",
+            }[fault]
+            if ordered
+            else "isolation|differs from eager|Incomplete two-block"
+        )
+        with pytest.raises(RuntimeError, match=pattern):
             verify()
+        if fault == "snapshot":
+            assert not regions and not any(op.lib.calls for op in ops)
+            return
     else:
         stats = verify()
-        assert stats == probe.EXPECTED
+        assert stats == (probe.ORDERED_EXPECTED if ordered else probe.EXPECTED)
+        if ordered:
+            assert stats["frozen"] == 0 and stats["internal_checks"] == 576 and stats["eager_experts"] == 32
+            assert not any(d["changed"] for d in stats["drift"].values())
         assert stats["routed_checks"] == 32 and stats["replays"] == 16
         assert stats["injection_checks"] == 32
         assert stats["rows"] == 12 and stats["second_column"] == 3 and stats["remaps"] == 6
@@ -89,24 +141,30 @@ def test_reference_injection_is_an_independent_cpu_copy(rows):
     assert down.injection.any()
 
 
-def test_pair_requires_synthetic_mode(monkeypatch, capsys):
+@pytest.mark.parametrize("flag", ["--check-pair", "--ordered-pair"])
+def test_pair_requires_synthetic_mode(monkeypatch, capsys, flag):
     monkeypatch.setattr(torch.multiprocessing, "spawn", lambda *a, **kw: pytest.fail("unexpected launch"))
     with pytest.raises(SystemExit):
-        joined.main(["--check-pair", "--model", ".", "--hc", "hc.so", "--int8-moe", "m.so"])
-    assert "--check-pair requires --synthetic" in capsys.readouterr().err
+        joined.main([flag, "--model", ".", "--hc", "hc.so", "--int8-moe", "m.so"])
+    assert f"{flag} requires" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "counts", "extra"])
-def test_require_full_pair_coverage_on_all_ranks(tmp_path, fault):
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("fault", [None, "missing", "counts", "extra", "other_mode"])
+def test_require_full_pair_coverage_on_all_ranks(tmp_path, ordered, fault):
+    expected = probe.ORDERED_EXPECTED if ordered else probe.EXPECTED
     for rank in range(8):
-        data = dict(rank=rank, layer=None, graphs=2, checks=10, rows=15, max_abs=0.0001, pair=probe.EXPECTED.copy())
+        data = dict(rank=rank, layer=None, graphs=2, checks=10, rows=15, max_abs=0.0001, pair=expected.copy())
         if rank == 6 and fault == "missing":
             del data["pair"]
         if rank == 6 and fault == "counts":
             data["pair"]["route_snapshots"] -= 1
+        if rank == 6 and fault == "other_mode":
+            data["pair"] = probe.EXPECTED if ordered else probe.ORDERED_EXPECTED
         (tmp_path / f"rank-{rank}.json").write_text(json.dumps(data))
     if fault:
         with pytest.raises(RuntimeError, match="Incomplete"):
-            joined._collect(tmp_path, None, fault != "extra")
+            joined._collect(tmp_path, None, fault != "extra", ordered and fault != "extra")
     else:
-        assert joined._collect(tmp_path, None, True)["synthetic_pair_per_rank"] == probe.EXPECTED
+        key = "synthetic_ordered_pair_per_rank" if ordered else "synthetic_pair_per_rank"
+        assert joined._collect(tmp_path, None, True, ordered)[key] == expected

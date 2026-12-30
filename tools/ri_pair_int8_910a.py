@@ -66,14 +66,14 @@ class _Sample(cuts._Sample):
         super().__init__(block, x)
         # Make the contribution reference-only. _Sample._merge saves a clone
         # in refs instead of copying the value into a recorded input.
-        del self.products["routed"]
+        self.rows = len(x)
         self.command = None
         self.snapshots = 0
 
     def snapshot(self, hook, before):
         reader = hook.graph
         int8._check_stream(reader.op, reader.stream)
-        n = len(self.products["shared"])
+        n = self.rows
         graph = reader.graphs.get(n)
         advance = tuple(now - last for last, now in zip(before, _progress(hook), strict=True))
         if (

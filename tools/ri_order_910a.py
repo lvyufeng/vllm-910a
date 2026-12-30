@@ -94,41 +94,54 @@ class _Mix:
             self.down = _Linear(owner.input_mix_weight_down_block_inject, 260, 8192, padding=12)
         self.up = _Linear(owner.input_mix_weight_up, 8192, 256)
 
-    def __call__(self, pending):
+    def components(self, pending):
         hidden, norm = self.hc.hc_combine_norm(
             *pending, self.owner.hc_norm.weight, self.owner.config.rms_norm_eps, 4
         )
-        low, injection = self.down(norm), None
+        down = low = self.down(norm)
+        injection = None
         if not self.final:
-            low, injection = low.split((256, 4), dim=-1)
-        gate = self.up(self.hc.hc_silu(low, 4))
-        return hidden, self.hc.hc_gate_mix(norm, gate, 4), injection
+            low, injection = down.split((256, 4), dim=-1)
+        activated = self.hc.hc_silu(low, 4)
+        gate = self.up(activated)
+        return hidden, self.hc.hc_gate_mix(norm, gate, 4), injection, norm, activated, down, gate
+
+    def __call__(self, pending):
+        return self.components(pending)[:3]
 
 
-class _OrderedExperts:
+class _OrderedShared:
     def __init__(self, mlp, tp):
-        self.mlp = mlp
-        self.router = _Linear(mlp.experts.gate, 256, 2048, router=True)
         width = 512 if mlp.replicate_shared_expert else 512 // tp
         shared = mlp.shared_expert
         self.gate_up = _Linear(shared.gate_up_proj, 2 * width, 2048)
         self.down = _Linear(shared.down_proj, 2048, width)
         self.gate = _Linear(shared.expert_gate, 1, 2048)
 
+    def shared(self, x):
+        gate, up = self.gate_up(x).chunk(2, dim=-1)
+        return torch.sigmoid(self.gate(x)) * self.down(F.silu(gate) * up)
+
+
+class _OrderedExperts(_OrderedShared):
+    def __init__(self, mlp, tp):
+        self.mlp = mlp
+        self.router = _Linear(mlp.experts.gate, 256, 2048, router=True)
+        super().__init__(mlp, tp)
+
     def __call__(self, x, reduce):
         mlp = self.mlp
         routed = mlp.experts.routed_experts
         weights, ids = routed._select_experts(x, self.router(x), enable_force_load_balance=False)
         local = _routed(routed, x, weights, ids)
-        gate, up = self.gate_up(x).chunk(2, dim=-1)
-        shared = torch.sigmoid(self.gate(x)) * self.down(F.silu(gate) * up)
+        shared = self.shared(x)
         if mlp.replicate_shared_expert:
             return reduce(local) + shared
         return reduce(shared + local)
 
 
 class _OrderedBlock:
-    def __init__(self, block, hc):
+    def __init__(self, block, hc, *, experts=_OrderedExperts):
         attn = block.linear_attn
         tp = attn.tp_size
         if tp not in (4, 8):
@@ -138,7 +151,7 @@ class _OrderedBlock:
         self.qkvz = _Linear(attn.in_proj_qkvz, 12288 // tp, 2048)
         self.ba = _Linear(attn.in_proj_ba, 64 // tp, 2048)
         self.out = _Linear(attn.out_proj, 2048, 4096 // tp)
-        self.experts = _OrderedExperts(block.mlp, tp)
+        self.experts = experts(block.mlp, tp)
 
 
 def ordered_executor(blocks, hc, attention):

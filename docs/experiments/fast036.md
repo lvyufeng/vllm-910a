@@ -356,6 +356,25 @@ export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4
 
 `pair_int8` 以 `calls` 计解码步。每步要求 `frozen` 增加 14、`route_snapshots` 增加 2、`replays` 增加 2、`internal_checks` 增加 44。其中的 `routed_checks` 为 4 次，不额外相加。若任一分片缺少快照或不一致，不把该步计为通过。`--check-segment` 和 `--check-pair-cuts` 保留原先的严格判据。
 
+### 双层定序投影与真八位专家对照
+
+**仅完成 CPU 逻辑验证，尚无这个模式的 910A 结果。** [定序双层检查](../../tools/ri_ordered_pair_910a.py)将上一项每步从图外复制的 14 份投影与共享输出改为图内计算。每层包括注意力与 MLP 两组 HC 降维及升维、GDN 的 QKVZ 和 B/A、带门控的共享专家。注意力输出投影也改为同样的 FP32 固定顺序加法树。它占用额外内存，目的是隔离乘加顺序与回放差异，不是加速实现。
+
+`frozen=0` 只表示不再从外部读取上述结果。图仍从上游接收解码输入、两份递推历史及两套本步检查过的 Top-K 编号和权重。第二层用的是上游路由，不按私有第一层的输出重新选专家。每层有独立的 W8A8 可写区；使用另一套工作区和即时发射接口重算私有参考，避免与录制命令共用可写缓冲。图不接管选路、调度、页写入或生成结果。
+
+先在符合上节条件的独占八卡上运行无模型对照。加 `--ordered-pair` 后不再生成替代投影结果：合成参考在 CPU 上按行、沿末维计算，录图分支则沿转置后的首维求和。两边只比较 HC 的 260 个有效通道；参考的注入值是独立零偏移副本。仍执行单片段预检、交错页切换、第二列恢复和原始读者缓冲覆盖。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 timeout -k 15s 750s ./run.sh -m probe_ri_joined_tp8_910a \
+    --int8-moe "$PWD/build/int8_moe/lib910a_moe.so" --hc "$PWD/build/fused_hc/lib910a_hc.so" \
+    --synthetic --check-pair --ordered-pair
+```
+
+要求 `synthetic_ordered_pair_per_rank` 八份计数一致。8 步 12 行、16 次回放，每层每次核对 18 份中间值，共 576 次，另核对 48 个 SSM 列、卷积窗口和两层输出三元组。路由快照 16 份，即时专家调用与图内路由输出核对各 32 次。合成模式的五组差异都必须为零。CPU 测试用相同分片尺寸，模拟原生专家、录图和求和，不能替代上述设备验证。
+
+实际模型需先通过前一节的 `--check-pair-int8` 对照，再另起进程，将该参数**替换**为 `--check-ordered-pair-int8`，保留 `--ri-int8`、`--ri-device-routes` 和 `--check-fast`。不加该新参数则不开启新检查。`ordered_pair_int8` 每步应有 72 次中间值核对、4 次私有即时专家调用、4 次路由专家输出核对和 2 次路由快照。两次私有即时执行、即时与回放、两次回放均须逐位相同。`live_eager` 和 `live_ri` 分别记录实际路径与私有即时、实际路径与回放的差异，两份统计必须一致，**允许非零**。这部分不等于上游数值通过，更不表示可替换计算。移除全部诊断与加速参数才回到默认路径。
+
 ### 八卡草稿后半段定序对照
 
 [草稿对照工具](../../tools/ri_draft_910a.py)从草稿 QSA 门控后的本地 512 维输入开始，单图包含输出投影和归约、HC 合并与混合、路由和共享专家、第二次归约、末端 HC 混合。它只在草稿实例上暂存本步输入，原始投影、两次 HC 调用及其返回值都保留。嵌入、QSA 索引和缓存更新、词表投影、采样、接受和回滚不在这张图里。

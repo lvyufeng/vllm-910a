@@ -15,9 +15,11 @@ import torch
 import torch.nn.functional as F
 
 if __package__:
+    from . import ri_ordered_pair_910a as ordered_pair
     from . import ri_pair_int8_910a as pair
     from .probe_ri_pages_910a import pool
 else:
+    import ri_ordered_pair_910a as ordered_pair
     import ri_pair_int8_910a as pair
     from probe_ri_pages_910a import pool
 
@@ -55,13 +57,57 @@ class _Product(torch.nn.Module):
         return self.draw(len(x), self.width)
 
 
-class _Output(torch.nn.Module):
-    def __init__(self, weight, eager):
+class _Matrix(torch.nn.Module):
+    """Independent row-major CPU tree. Never called from the device graph."""
+
+    def __init__(self, draw, device, out, width, *, hc=False):
         super().__init__()
-        self.weight, self.eager = weight, eager
+        weight = draw(out, width, scale=width**-0.5, host=True)
+        if hc:
+            weight = weight.bfloat16()
+        self.padding = 12 if out == 272 else 0
+        if self.padding:
+            weight[-self.padding :].fill_(float("nan"))
+        # The reference never reads the device weights. Transport HC as
+        # expanded FP32 so even the test setup needs no BF16 device kernel.
+        self.host = weight[: out - self.padding].float().clone()
+        self.weight = (weight.float() if hc else weight).to(device, copy=True)
+
+    def forward(self, x):
+        rows = []
+        for row in x.detach().cpu().float():
+            terms = self.host * row
+            while terms.shape[-1] > 1:
+                first, second = terms.chunk(2, dim=-1)
+                terms = first + second
+            rows.append(terms[:, 0])
+        result = torch.stack(rows).half()
+        if self.padding:
+            self.injection = result[:, 256:260].clone(memory_format=torch.contiguous_format)
+            result = F.pad(result, (0, self.padding), value=float("nan"))
+        return result.to(x.device, copy=True)
+
+
+class _Shared(torch.nn.Module):
+    def __init__(self, draw, replicated, device):
+        super().__init__()
+        self.gate_up_proj = _Matrix(draw, device, 128, 2048)
+        self.down_proj = _Matrix(draw, device, 2048, 64)
+        self.expert_gate = _Matrix(replicated, device, 1, 2048)
+
+    def forward(self, x):
+        gate, up = self.gate_up_proj(x).split(64, dim=-1)
+        return torch.sigmoid(self.expert_gate(x)) * self.down_proj(F.silu(gate) * up)
+
+
+class _Output(torch.nn.Module):
+    def __init__(self, weight, eager, matrix=None):
+        super().__init__()
+        self.weight, self.eager, self.matrix = weight, eager, matrix
 
     def forward(self, core):
-        return self.eager(F.linear(core, self.weight)), None
+        local = F.linear(core, self.weight) if self.matrix is None else self.matrix(core)
+        return self.eager(local), None
 
 
 class _Merge:
@@ -80,9 +126,10 @@ class _Merge:
 class _Experts(torch.nn.Module):
     replicate_shared_expert = False
 
-    def __init__(self, index, draw, reader, eager):
+    def __init__(self, index, draw, reader, eager, shared=None):
         super().__init__()
         self.draw, self.eager = draw, eager
+        self.shared_expert = shared
         self.experts = _Merge(reader)
         self.index, self.calls = index, 0
 
@@ -96,11 +143,12 @@ class _Experts(torch.nn.Module):
         self.last = ids, weights.half()
         layer = self.experts.routed_experts
         routed = layer.quant_method.apply(layer, x, weights.to(x.device), ids.to(x.device)).routed_out
-        local = self.experts._maybe_fused_muls_add(self.draw(n, 2048), routed)
+        shared = self.draw(n, 2048) if self.shared_expert is None else self.shared_expert(x)
+        local = self.experts._maybe_fused_muls_add(shared, routed)
         return self.eager(local)
 
 
-def _block(index, rank, reader, eager):
+def _block(index, rank, reader, eager, *, ordered=False):
     device = reader.op.device
     draw = _random(device, 800 + rank * 2 + index)
     replicated = _random(device, 250 + index)
@@ -142,23 +190,38 @@ def _block(index, rank, reader, eager):
         )
 
     attn, mlp = mixer(), mixer()
+    shared = None
+    if ordered:
+        for owner in (attn, mlp):
+            owner.input_mix_weight_down_block_inject = _Matrix(replicated, device, 272, 8192, hc=True)
+            owner.input_mix_weight_up = _Matrix(replicated, device, 8192, 256, hc=True)
+        layer.in_proj_qkvz = _Matrix(draw, device, 1536, 2048)
+        layer.in_proj_ba = _Matrix(draw, device, 8, 2048)
+        out = _Matrix(draw, device, 2048, 512)
+        layer.out_proj = _Output(out.weight, eager, out)
+        shared = _Shared(draw, replicated, device)
+
+    def parameters():
+        yield from (attn.hc_norm.weight, mlp.hc_norm.weight, layer.conv1d.weight, layer.A_log, layer.dt_bias)
+        yield layer.norm.weight
+        yield layer.out_proj.weight
+        if ordered:
+            for owner in (attn, mlp):
+                yield owner.input_mix_weight_down_block_inject.weight
+                yield owner.input_mix_weight_up.weight
+            yield layer.in_proj_qkvz.weight
+            yield layer.in_proj_ba.weight
+            yield shared.gate_up_proj.weight
+            yield shared.down_proj.weight
+            yield shared.expert_gate.weight
+
     return NS(
         linear_attn=layer,
         raw=raw,
-        mlp=_Experts(index, draw, reader, eager),
+        mlp=_Experts(index, draw, reader, eager, shared),
         attn_hyper_connection=attn,
         mlp_hyper_connection=mlp,
-        parameters=lambda: iter(
-            (
-                attn.hc_norm.weight,
-                mlp.hc_norm.weight,
-                layer.conv1d.weight,
-                layer.A_log,
-                layer.dt_bias,
-                layer.norm.weight,
-                layer.out_proj.weight,
-            )
-        ),
+        parameters=parameters,
     )
 
 
@@ -227,16 +290,25 @@ def _step(check, hc, gdn, draw, n, request, resume):
     )
     second = check.leave(steps[1], **dict(zip(pair.segment._FIELDS, first, strict=True)))
     errors = []
+    if check.ordered and check.drift["live_ri"]["changed"]:
+        # Here the live path is an independent implementation of exactly the
+        # same arithmetic. Unlike the vLLM observation it must agree too.
+        errors.append(f"synthetic reference changed: {sorted(check.drift['live_ri']['components'])}")
     injection_checks = 0
-    for block, actual, (result, saved), sample in zip(
-        check.blocks, (first, second), snapshots, check.graphs[n][0].samples, strict=True
+    region = check.graphs[n][0]
+    for block, actual, (result, saved), sample, outputs in zip(
+        check.blocks, (first, second), snapshots, region.samples, region.outputs, strict=True
     ):
         if result is not actual or not torch.equal(saved, block.raw.cpu()):
             errors.append("live boundary or page pool changed")
         for name, mixer in (("attn", block.attn_hyper_connection), ("mlp", block.mlp_hyper_connection)):
             # Slice after transfer so the comparator never reads an offset
             # device view using the same operation it is meant to validate.
-            staged = sample.products[name + ".down"].cpu()[:, 256:260]
+            if check.ordered:
+                down = outputs[region.labels.index(name + ".down")]
+            else:
+                down = sample.products[name + ".down"]
+            staged = down.cpu()[:, 256:260]
             if not pair.int8._bitwise_equal(staged, mixer.input_mix_weight_down_block_inject.injection):
                 errors.append(f"{name} injection changed")
             injection_checks += 1
@@ -251,7 +323,7 @@ def _step(check, hc, gdn, draw, n, request, resume):
     return injection_checks
 
 
-def verify(hc, gdn, rank, ops, reduce, eager, agree):
+def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False):
     ctx = NS(attn_metadata={})
     device = ops[0].device
     with ExitStack() as stack:
@@ -260,15 +332,21 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree):
         readers = [pair.int8.ExpertReplay(op, verify=True, routes=bank) for op in ops]
         for reader in readers:
             stack.callback(reader.close)
-        blocks = tuple(_block(i, rank, reader, eager) for i, reader in enumerate(readers))
+        blocks = tuple(_block(i, rank, reader, eager, ordered=ordered) for i, reader in enumerate(readers))
         hooks = tuple(block.mlp.experts.routed_experts.quant_method.apply for block in blocks)
-        check = pair.Int8Check(
+        checker = ordered_pair.OrderedInt8Check if ordered else pair.Int8Check
+        execute = (
+            ordered_pair.ordered_pair_executor(blocks, hc, gdn)
+            if ordered
+            else partial(pair.cuts.cut_block, hc, gdn)
+        )
+        check = checker(
             blocks,
             gdn,
             lambda: ctx,
             lambda md, _: md,
             reduce,
-            partial(pair.cuts.cut_block, hc, gdn),
+            execute,
             agree,
             hooks=hooks,
             record=_isolated,
@@ -278,7 +356,8 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree):
         checks = sum(_step(check, hc, gdn, draw, *step) for step in _STEPS)
         stats = check.stats()
         stats["injection_checks"] = checks
-        if stats != EXPECTED or bank.stats() != dict(
+        expected = ORDERED_EXPECTED if ordered else EXPECTED
+        if stats != expected or bank.stats() != dict(
             route_checks=16, route_audits=16, route_rows=24, route_graphs=2
         ):
             raise RuntimeError(f"Incomplete two-block coverage: {stats}, {bank.stats()}")
@@ -300,4 +379,17 @@ EXPECTED = dict(
     state_checks=48,
     route_snapshots=16,
     routed_checks=32,
+)
+
+# Unlike the live-worker diagnostic, the synthetic CPU projection oracle
+# implements the same arithmetic order. All five comparisons must be exact.
+ORDERED_EXPECTED = dict(
+    EXPECTED,
+    frozen=0,
+    internal_checks=576,
+    eager_experts=32,
+    drift={
+        name: dict(changed=0, components={}, max_abs=0.0)
+        for name in ("live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri")
+    },
 )

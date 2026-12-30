@@ -247,10 +247,15 @@ def _worker(rank, directory, args):
                 shard = synthetic_shard(TP, torch.Generator(device="cpu").manual_seed(1918 + rank))
                 other = experts.Int8Experts(*shard, args.int8_moe, device)
                 del shard
-                result["pair"] = pair_probe.verify(hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree)
-                # Per step: two product and route votes per block, two replay
-                # votes and one isolation vote. Four sums per warm-up/recording.
-                if votes != 10 + 8 * 7 or reduce.calls != 9 + 2 * 2 * 4:
+                ordered = args.ordered_pair
+                result["pair"] = pair_probe.verify(
+                    hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered
+                )
+                # Both modes vote seven times: four block checks, two replay
+                # votes (ordered: route recheck + comparison), then isolation.
+                # Ordered also runs two eager private references per step.
+                reference_sums = 8 * 2 * 4 if ordered else 0
+                if votes != 10 + 8 * 7 or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
                     raise RuntimeError("Unexpected pair votes or Python HCCL submissions")
             _check_mappings(args.home)
     # Success is only visible after graph, communicator and c10d teardown.
@@ -258,12 +263,16 @@ def _worker(rank, directory, args):
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)
 
 
-def _collect(directory, layer, check_pair=False):
+def _collect(directory, layer, check_pair=False, ordered_pair=False):
+    if (ordered_pair and not check_pair) or (check_pair and layer is not None):
+        raise ValueError("Pair checks require synthetic shards")
+    expected = pair_probe.ORDERED_EXPECTED if ordered_pair else pair_probe.EXPECTED
+    label = "synthetic_ordered_pair_per_rank" if ordered_pair else "synthetic_pair_per_rank"
     results = []
     for rank in range(TP):
         report = json.loads((directory / f"rank-{rank}.json").read_bytes())
         error = report.pop("max_abs")
-        if check_pair and report.pop("pair", None) != pair_probe.EXPECTED:
+        if check_pair and report.pop("pair", None) != expected:
             raise RuntimeError(f"Incomplete two-block report from rank {rank}")
         if (
             report != dict(rank=rank, layer=layer, graphs=2, checks=10, rows=15)
@@ -283,7 +292,7 @@ def _collect(directory, layer, check_pair=False):
         checks_per_rank=10,
         rows_per_rank=15,
         hc_max_abs=max(results),
-        **({"synthetic_pair_per_rank": pair_probe.EXPECTED} if check_pair else {}),
+        **({label: expected} if check_pair else {}),
     )
 
 
@@ -292,6 +301,9 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic", action="store_true", help="Generate independent TP8 expert shards")
     parser.add_argument("--check-pair", action="store_true", help="Also check two synthetic GDN/W8A8 blocks")
+    parser.add_argument(
+        "--ordered-pair", action="store_true", help="With --check-pair, recompute projections and shared experts"
+    )
     source.add_argument("--model", type=Path, help="Trusted local snapshot with regular safetensors files")
     parser.add_argument("--layer", type=int, help="Target layer 0..39, only with --model (default 0)")
     parser.add_argument("--int8-moe", type=Path, required=True, help="Trusted local W8A8 expert library")
@@ -301,6 +313,8 @@ def main(argv=None):
         parser.error("--layer requires --model")
     if args.check_pair and not args.synthetic:
         parser.error("--check-pair requires --synthetic")
+    if args.ordered_pair and not args.check_pair:
+        parser.error("--ordered-pair requires --check-pair and --synthetic")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
         parser.error("Use one standalone process, not a distributed launcher")
     if os.getenv("ASCEND_RT_VISIBLE_DEVICES") != "0,1,2,3,4,5,6,7" or os.getenv("TASK_QUEUE_ENABLE") != "0":
@@ -322,7 +336,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="joined-tp8-") as tmp:
         directory = Path(tmp)
         torch.multiprocessing.spawn(_worker, args=(directory, args), nprocs=TP, join=True)
-        summary = _collect(directory, args.layer, args.check_pair)
+        summary = _collect(directory, args.layer, args.check_pair, args.ordered_pair)
     print("RI_JOINED_TP8_OK", json.dumps(summary, allow_nan=False), flush=True)
 
 
