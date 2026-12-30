@@ -157,6 +157,8 @@ class _Site:
         except BaseException:
             if self.reader.fixed_prompt:
                 self.reader.reject()
+            elif self.parent.warm is not None:
+                self.parent.warm.reject("shared preparation")
             raise
 
     def _prepare_shared(self, hidden_states):
@@ -173,11 +175,10 @@ class _Site:
             self.phase = "routed"
         return result
 
-    def _record_fixed(self, region, staged):
+    def _record_checked(self, region, check):
         # First-use recording itself submits two sums. Fence deferred errors
         # between them, and again before the ordinary TP comparison.
         control = self.parent.attention
-        check = partial(self.reader.check_recording, region, staged)
         guard = partial(control._check, "expert warm-up", check)
         try:
             replay = self.parent.stack.enter_context(self.parent.record(region, before_capture=guard))
@@ -220,12 +221,18 @@ class _Site:
                 raise RuntimeError("Missing fixed INT8 attention owner or wrong site")
             staged = self.reader.before_sum(region, first)
             if first:
-                replay = self._record_fixed(region, staged)
+                replay = self._record_checked(region, partial(self.reader.check_recording, region, staged))
+        elif parent.warm is not None:
+            check = parent.warm.before_sum(self, region, first)
+            if first:
+                replay = self._record_checked(region, check)
         elif first:
             replay = parent.stack.enter_context(parent.record(region))
         if reference is not None:
             region.check_join(replay, self.merge, self.reduce, parent.agree, shared, reference, hidden, injection)
             parent.checked += 1
+        elif parent.warm is not None:
+            parent.warm.repeat("expert", self.index, region, replay)
         else:
             replay()
         self.shared_out, self.routed_out = shared, graph.out.clone()
@@ -272,7 +279,7 @@ class _Site:
             raise RuntimeError("Unexpected local shard at joined TP reduction")
         region = self.region
         region.bind_stream()
-        if self.parent.verify:
+        if self.parent.verify or self.parent.warm is not None:
             # A custom op can mutate data without changing the pointer or
             # strides. Check what actually came back from finalize, not only
             # the values that went into the recording before finalize ran.
@@ -301,6 +308,7 @@ class JoinedBridge(native.FusedBridge):
             raise ValueError("Expected a different INT8 reader at every joined site")
         self.sites = [_Site(self, i, reader) for i, reader in enumerate(readers)]
         self.joins = self.handoff_checks = 0
+        self.warm = None
 
     def install(self, stack):
         super().install(stack)

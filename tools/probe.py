@@ -221,7 +221,10 @@ def check_gdn_replays(replies, plans, ranks):
 
 def main():
     with ExitStack() as cleanup:
-        _main(cleanup)
+        result = _main(cleanup)
+    # Do not publish timing if any worker failed to release its recordings.
+    if result is not None:
+        print("RI_JOINED_TIMING", json.dumps(result, allow_nan=False), flush=True)
 
 
 def _main(cleanup):
@@ -580,6 +583,13 @@ def _main(cleanup):
     if fast_options:
         cleanup.enter_context(fast.session(engine, fast_options, args.tp_size, args.check_fast))
         previous_fast = None
+    timing = None
+    if args.time_ri_joined:
+        if __package__:
+            from .ri_warm_910a import Timing
+        else:
+            from ri_warm_910a import Timing
+        timing = Timing(args.prompt_ids, args.max_tokens, args.repeat, args.mtp)
     params = vllm.SamplingParams(max_tokens=args.max_tokens, temperature=0, ignore_eos=True, logprobs=args.logprobs)
     gdn_plans = []
     for iteration, prompt in enumerate(request_sequence(args.prompt_ids, args.repeat, args.interleave_ids)):
@@ -688,12 +698,16 @@ def _main(cleanup):
                 output_rows=len(tokens),
                 metrics=metrics,
             )
+            if timing is not None:
+                timing.accept(engine, previous_fast, prompt, tokens, metrics, elapsed)
             print("FAST_STATS", json.dumps(previous_fast, allow_nan=False), flush=True)
         if args.trace and iteration == 0:
             engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))
             print(f"TRACE_WRITTEN {args.trace}", flush=True)
         label = "DECODE_OK" if args.max_tokens > 1 else "PREFILL_OK"
         print(f"{label} weights={load_format} tokens={tokens} run={iteration + 1} wall_s={elapsed:.3f}", flush=True)
+    if timing is not None:
+        return timing.summary()
     if args.matrix_member:
         verify_step_matrix.seal(args)
     if args.cube_steps is not None:

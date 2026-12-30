@@ -136,12 +136,17 @@ def add_options(parser):
     group.add_argument(
         "--ri-join-experts",
         action="store_true",
-        help="Check W8A8 experts and local merge inside the fused bridge (requires device routes and --check-fast)",
+        help="Join W8A8 and local merge with the fused bridge (device routes; --check-fast or --time-ri-joined)",
     )
     group.add_argument(
         "--ri-join-attention",
         action="store_true",
-        help="Join each attention output projection and TP sum to the following native HC (--ri-fused-bridge and --check-fast)",
+        help="Join each attention output projection and TP sum to the following native HC (normally --check-fast)",
+    )
+    group.add_argument(
+        "--time-ri-joined",
+        action="store_true",
+        help="TP8 only: check one full request before timing identical requests through both joined graphs",
     )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
@@ -164,6 +169,19 @@ def configuration(args):
     from pathlib import Path
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
+    timing = args.time_ri_joined
+    if timing and (
+        args.check_fast
+        or not args.ri_join_attention
+        or not args.ri_join_experts
+        or args.interleave_ids is not None
+        or getattr(args, "logprobs", None) is not None
+        or not 5 <= getattr(args, "repeat", 0) <= 32
+        or not 2 <= args.max_tokens <= 16
+    ):
+        raise ValueError(
+            "--time-ri-joined needs both joins, 5..32 repeats and 2..16 outputs without interleaving, logprobs or --check-fast"
+        )
     tp4 = args.ri_int8_tp4 is not None
     if tp4 and (args.ri_int8 is not None or args.tp_size != 4 or args.mtp or args.check_fast is not True):
         raise ValueError("Use --ri-int8-tp4 alone with TP4 AR and --check-fast")
@@ -171,12 +189,14 @@ def configuration(args):
         raise ValueError("--ri-device-routes requires --ri-int8")
     if args.ri_int8_prompt and (not args.ri_device_routes or not args.check_fast):
         raise ValueError("--ri-int8-prompt requires --ri-int8, --ri-device-routes and --check-fast")
-    if args.ri_join_experts and (not args.ri_device_routes or args.ri_fused_bridge is None or not args.check_fast):
+    if args.ri_join_experts and (
+        not args.ri_device_routes or args.ri_fused_bridge is None or not (args.check_fast or timing)
+    ):
         raise ValueError(
-            "--ri-join-experts requires --ri-int8, --ri-device-routes, --ri-fused-bridge and --check-fast"
+            "--ri-join-experts requires --ri-int8, --ri-device-routes, --ri-fused-bridge and --check-fast or --time-ri-joined"
         )
-    if args.ri_join_attention and (args.ri_fused_bridge is None or not args.check_fast):
-        raise ValueError("--ri-join-attention requires --ri-fused-bridge and --check-fast")
+    if args.ri_join_attention and (args.ri_fused_bridge is None or not (args.check_fast or timing)):
+        raise ValueError("--ri-join-attention requires --ri-fused-bridge and --check-fast or --time-ri-joined")
     if args.stream_hc is not None:
         if "hc" in options or args.tp_size not in (4, 8):
             raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
@@ -418,7 +438,10 @@ def configuration(args):
         options["mtp_handoff"] = _native_paths(args.check_mtp_handoff, options["ri_int8_mtp_routes"])
     if args.ri_join_attention:
         options["ri_join_attention"] = "ri_joined_bridge" if args.ri_join_experts else "ri_fused_bridge"
-        _attention_options(options, args.check_fast, args.mtp)
+        _attention_options(options, args.check_fast or timing, args.mtp)
+    if timing:
+        options["ri_warm"] = (len(args.prompt_ids), args.max_tokens, args.repeat)
+        _warm_options(options, args.check_fast, args.mtp)
     if tp4 and set(options) != {_TP4_INT8}:
         raise ValueError("TP4 W8A8 is an exclusive AR check")
     return options
@@ -439,6 +462,22 @@ def _joined_reader(keys, draft):
     if fixed in keys:
         return fixed
     return "ri_int8_mtp_routes" if draft else "ri_int8_routes"
+
+
+def _warm_options(options, verify, draft):
+    reader = "ri_int8_mtp_routes" if draft else "ri_int8_routes"
+    spec = options["ri_warm"]
+    if (
+        verify is not False
+        or set(options) != {"ri_warm", "ri_join_attention", "ri_joined_bridge", reader}
+        or options["ri_join_attention"] != "ri_joined_bridge"
+        or not isinstance(spec, (tuple, list))
+        or len(spec) != 3
+        or any(type(n) is not int for n in spec)
+        or not (3 <= spec[0] <= 16 and 2 <= spec[1] <= 16 and 5 <= spec[2] <= 32)
+    ):
+        raise ValueError("Expected only TP8 joined attention, W8A8 and HC for --time-ri-joined")
+    return {k: v for k, v in options.items() if k != "ri_warm"}
 
 
 def _attention_options(options, verify, draft):
@@ -1027,6 +1066,18 @@ def validate_reports(
         raise RuntimeError("Incomplete acceleration reports from TP workers")
     if any(set(report) != set(options) for report in reports.values()):
         raise RuntimeError("Missing acceleration path in worker reports")
+    if "ri_warm" in options:
+        if __package__:
+            from .ri_warm_910a import validate
+        else:
+            from ri_warm_910a import validate
+        draft = "ri_int8_mtp_routes" in options
+        paths = _warm_options(options, verify, draft)
+        # Reconstruct the first checked request from cumulative counters.
+        # Never present timed replays as additional numerical comparisons.
+        cold = validate(reports, previous, tp, options["ri_warm"], draft, prompt_rows, output_rows, metrics)
+        _validate_paths(cold, tp, paths, True, None, prompt_rows, output_rows)
+        return reports
     if "mtp_handoff" in options:
         if __package__:
             from .ri_mtp_handoff_910a import validate
@@ -1327,6 +1378,11 @@ class FastWorker:
     def install_fast_910a(self, options, verify):
         if getattr(self, "_fast_stack", None) is not None:
             raise RuntimeError("910A acceleration is already installed")
+        warm = None
+        if "ri_warm" in options:
+            warm = options["ri_warm"]
+            options = _warm_options(options, verify, self.model_runner.speculator is not None)
+            verify = True  # no switch until the driver accepts all eight reports
         groups = (
             {"hc", "stream_hc", *_BRIDGES},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
@@ -1513,6 +1569,12 @@ class FastWorker:
                     op.install(path, verify=verify)
                     stack.callback(op.uninstall)
                     ops[name] = op
+            if warm is not None:
+                if __package__:
+                    from .ri_warm_910a import Warm
+                else:
+                    from ri_warm_910a import Warm
+                ops["ri_warm"] = Warm(stack, ops, warm, self.model_runner.speculator is not None)
             self._fast_ops = ops
             self._fast_stack = stack.pop_all()
         return self.rank
@@ -1527,6 +1589,13 @@ class FastWorker:
         if request:
             raise ValueError("Request evidence is only for the MTP handoff")
         return self.rank, {name: op.stats() for name, op in self._fast_ops.items()}
+
+    def arm_ri_reuse_910a(self, request):
+        warm = (getattr(self, "_fast_ops", None) or {}).get("ri_warm")
+        if warm is None:
+            raise RuntimeError("No qualified joined replay session")
+        warm.arm(request)
+        return self.rank
 
     def release_fast_910a(self):
         stack = getattr(self, "_fast_stack", None)

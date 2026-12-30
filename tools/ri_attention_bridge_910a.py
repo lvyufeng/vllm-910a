@@ -94,6 +94,8 @@ class AttentionBridge:
         self.graphs = {}
         self.pending = self.ready = None
         self.checked = self.handoffs = 0
+        self.warm = None
+        self.reused = 0
         self.closed = False
 
     def _check(self, phase, fn):
@@ -155,6 +157,7 @@ class AttentionBridge:
         block, layer, _ = self.sites[index]
         mixer = block.mlp_hyper_connection
         region = replay = None
+        reuse = self.warm is not None and self.warm.reusing
 
         def stage():
             nonlocal region, replay
@@ -174,24 +177,38 @@ class AttentionBridge:
                 or any(t.device != layer.weight.device or t.dtype != torch.float16 for t in (x, hidden, injection))
             ):
                 raise RuntimeError("Wrong attention source, layout or context")
+            if self.warm is not None:
+                self.warm.attend(index, n)
             if n <= 2:
                 region, replay = self.graphs.get((index, n), (None, None))
+                if reuse and (region is None or replay is None):
+                    raise RuntimeError("Unqualified attention shape")
                 if region is None:
                     region = _Region(self, layer, mixer, x)
                 region.guard()
                 region.stage(mixer, x, hidden, injection)
+                if reuse:
+                    self.warm.prepare(region.outputs)
             return index, n, replay is not None
 
         self._check("staging", stage)
         _, ctx, hidden, injection = self.pending
         self.pending = None
         n = len(x)
-        # The saved forward uses the normal vLLM projection and TP domain.
-        # It also remains the sole implementation for unchunked prompts.
-        output = original(x)
+        # The upstream projection remains the sole implementation for prompts.
         if n > 2:
+            output = original(x)
             self.prompts[index, n] += 1
             return output
+        if reuse:
+            # No second GEMM, ordinary TP sum or eager HC. The same consumer
+            # must still check ownership, contents and copy the actual outputs.
+            self.warm.repeat("attention", index, region, replay)
+            self.reused += 1
+            reduced = region.outputs[0].clone()
+            self.ready = index, ctx, hidden, reduced, injection, region
+            return reduced, None
+        output = original(x)
         if replay is None:
             # A deferred error after the warm-up sum must stop peers before
             # capture; a failed capture must stop them before replay. A failed
@@ -274,7 +291,7 @@ class AttentionBridge:
             or ref["calls"] != ref["verify_calls"]
             or ref["calls"] != ref["combine_norm_calls"]
             or ref["calls"] != self.checked
-            or self.handoffs != self.checked
+            or self.handoffs != self.checked + self.reused
             or sum(self.counts.values()) != self.handoffs
             or ref["errors"]
             or ref["fallbacks"]
@@ -283,7 +300,7 @@ class AttentionBridge:
         ):
             raise RuntimeError("Incomplete attention replay")
         stats = dict(
-            calls=self.checked,
+            calls=self.handoffs,
             rows=0,
             draft_calls=0,
             draft_rows=0,

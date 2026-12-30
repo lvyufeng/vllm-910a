@@ -393,6 +393,7 @@ class ExpertReplay:
         self.op = op
         self.stream = op.stream
         self.routes = routes
+        self.guard_replay = False
         self.join = None  # optional owner of the combined 1/2-row recording
         self.verify = verify
         self.record = record or self._record
@@ -490,7 +491,7 @@ class ExpertReplay:
             else:
                 for tensor in graph.scratch:
                     tensor.zero_()
-                graph.out.fill_(-1024)
+                graph.out.fill_(float("nan") if self.guard_replay else -1024)
                 graph.replay()
                 if first or self.verify:
                     expected = reference.cpu()
@@ -533,8 +534,15 @@ class _RoutedCall:
         self.calls = self.rows = 0
         self.installed = True
         self.original = layer.quant_method.apply
+        self.warm = None
 
     def __call__(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
+        if self.warm is not None:
+            with self.warm.dispatch(self, x):
+                return self._apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+        return self._apply(layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input)
+
+    def _apply(self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input):
         if not self.installed:
             raise RuntimeError("Inactive INT8 expert hook")
         try:
@@ -572,8 +580,15 @@ class _HeadCall:
         self.head, self.graph, self.fallback = head, graph, fallback
         self.calls = self.rows = 0
         self.installed = True
+        self.warm = None
 
     def __call__(self, head, hidden, head_dtype):
+        if self.warm is not None:
+            with self.warm.dispatch(self, hidden):
+                return self._apply(head, hidden, head_dtype)
+        return self._apply(head, hidden, head_dtype)
+
+    def _apply(self, head, hidden, head_dtype):
         if not self.installed:
             raise RuntimeError("Inactive INT8 head hook")
         if head is not self.head:

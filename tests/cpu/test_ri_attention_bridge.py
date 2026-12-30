@@ -83,6 +83,7 @@ class _Experts(_Runner):
 
 class Lab:
     fixed = False
+    timing = False
 
     def __init__(self, patch, stack, root, size=8, mtp=True, *, join=False, rank=0, reduce=None, agree=None):
         self.tp = NS(world_size=size, rank_in_group=rank, device_communicator=NS())
@@ -238,7 +239,10 @@ class Lab:
             assert self.events == ["open"]
 
     def start(self):
-        assert self.worker.install_fast_910a(dict(reversed(self.cfg.items())), True) == self.tp.rank_in_group
+        assert (
+            self.worker.install_fast_910a(dict(reversed(self.cfg.items())), not self.timing)
+            == self.tp.rank_in_group
+        )
         self.check = self.worker._fast_ops[KEY]
         self.parent = self.check.parent
         self.parent.record = partial(record_joined, self.rig) if self.join else self.record
@@ -260,11 +264,20 @@ class Lab:
             hidden, x, injection = source.mix(hidden) if prev is None else source.combine_and_mix(hidden, prev, inj)
             layer = self.check.sites[i][1]
             gated = self.gated(i, x)
+            reuse = self.timing and self.check.warm.reusing and n <= 2
+            if reuse:
+                layer.saved = None
             output, bias = layer.forward(gated)
-            assert bias is None and torch.equal(output, layer.saved[0])
+            assert bias is None
+            if reuse:
+                assert layer.saved is None  # no duplicate upstream GEMM / reduction
+            else:
+                assert torch.equal(output, layer.saved[0])
             if n <= 2:
                 region = self.check.ready[-1]
-                assert output.data_ptr() not in (layer.saved[0].data_ptr(), region.outputs[0].data_ptr())
+                assert output.data_ptr() != region.outputs[0].data_ptr()
+                if not reuse:
+                    assert output.data_ptr() != layer.saved[0].data_ptr()
                 if self.fault == "mutate":
                     output.add_(1)
                 if self.fault == "alias":
@@ -285,7 +298,8 @@ class Lab:
         result = model.hyper_connection_mixer.combine_and_mix(hidden, prev, inj)
         if self.join:
             live = self.draft if draft else self.target
-            live.head_hook(self.head, result[1][-1:], None)
+            width = 2 if self.timing and not draft and n == 2 else 1
+            live.head_hook(self.head, result[1][-width:], None)
         return result[:2]
 
     def close(self):
