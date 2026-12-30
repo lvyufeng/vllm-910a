@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check one fixed TP8 prompt expert grid on a single allocated 910A."""
+"""Check one fixed TP4/8 prompt expert grid on a single allocated 910A."""
 
 import argparse
 import json
@@ -22,13 +22,13 @@ else:
 
 
 @torch.inference_mode()
-def check_grid(op):
+def check_grid(op, tp=8):
     # The first recording must not depend on starting at full capacity.
     order = (3, 16, 1, 5, 2, 15, 4, 14, 6, 13, 7, 12, 8, 11, 9, 10, 16, 3)
     with ExitStack() as stack:
         routes = prompt.ri.DeviceRoutes(op.device, fixed_prompt=True)
         stack.callback(routes.close)
-        reader = prompt.FixedPromptExpert(op, True, routes=routes, site=0, vote=lambda tag: tag is not None)
+        reader = prompt.FixedPromptExpert(op, True, routes=routes, site=0, vote=lambda tag: tag is not None, tp=tp)
         stack.callback(reader.close)
         controls = {}
         for n in order:
@@ -83,8 +83,9 @@ def check_grid(op):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--synthetic", action="store_true", help="Generate one local TP8 shard on CPU")
-    source.add_argument("--model", type=Path, help="Use target layer 0, TP8 rank 0 of a trusted local snapshot")
+    source.add_argument("--synthetic", action="store_true", help="Generate one local shard on CPU")
+    source.add_argument("--model", type=Path, help="Use target layer 0, rank 0 of a trusted local snapshot")
+    parser.add_argument("--tp-size", type=int, choices=(4, 8), default=8, help="Shard geometry, not device count")
     parser.add_argument("--int8-moe", type=Path, required=True)
     args = parser.parse_args()
     if os.environ.get("TASK_QUEUE_ENABLE") != "0" or args.int8_moe.suffix != ".so" or not args.int8_moe.is_file():
@@ -98,13 +99,13 @@ def main():
         parser.error("Select one allocated Ascend 910A")
     torch.npu.set_device(0)
     shard = (
-        probe_fused_moe_910a.synthetic_shard(8, torch.Generator(device="cpu").manual_seed(918))
+        probe_fused_moe_910a.synthetic_shard(args.tp_size, torch.Generator(device="cpu").manual_seed(918))
         if args.synthetic
-        else probe_int8_moe.load_shard(args.model, 0, 8, 0)
+        else probe_int8_moe.load_shard(args.model, 0, args.tp_size, 0)
     )
     op = probe_int8_moe.Int8Experts(*shard, args.int8_moe, "npu:0")
     del shard
-    result = dict(synthetic=args.synthetic, tp=8, rank=0, **check_grid(op))
+    result = dict(synthetic=args.synthetic, tp=args.tp_size, rank=0, **check_grid(op, args.tp_size))
     print("RI_INT8_PROMPT_OK", json.dumps(result, allow_nan=False), flush=True)
 
 

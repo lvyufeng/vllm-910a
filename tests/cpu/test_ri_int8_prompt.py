@@ -38,8 +38,11 @@ def _emulate(buffers, n, x, ids, weights):
 
 
 class Experts(live.FakeExperts):
-    def __init__(self):
+    def __init__(self, width=64):
         super().__init__()
+        self.width = width
+        self.act = torch.empty((128, width), dtype=torch.float16)
+        self.az = torch.zeros((128, width // 32, 16, 32), dtype=torch.int8)
         self.lib.moe_run = lambda *args: 0
 
     def __call__(self, x, weights, ids):
@@ -60,7 +63,7 @@ def lab(rig, monkeypatch):  # noqa: F811
         if rows != 16:
             assert rows in (1, 2)
             return exact(lib, commands, rows, width, buffers, stream)
-        assert width == 64 and len(buffers) == 17
+        assert width in (64, 128) and len(buffers) == 17
         x, ids, weights = buffers[:3]
         scratch, out = buffers[7:12], buffers[12]
         px, pg, pa, pd = buffers[13:]
@@ -75,8 +78,8 @@ def lab(rig, monkeypatch):  # noqa: F811
         def replay():
             n = int(px[0])
             assert 3 <= n <= 16 and px.tolist() == [n, 2048]
-            assert pg.tolist() == [n, 8, 64, 2048, 4, 4] and pa.tolist() == [8 * n, 64]
-            assert pd.tolist() == [n, 8, 64, 2048, 0]
+            assert pg.tolist() == [n, 8, width, 2048, width // 16, 4] and pa.tolist() == [8 * n, width]
+            assert pd.tolist() == [n, 8, width, 2048, 0]
             assert 0 <= ids.min() and ids.max() < 256 and weights.isfinite().all()
             assert all(not t[n:].any() for t in (x, weights, ids))
             state.lengths.append(n)
@@ -514,7 +517,7 @@ static rtArgsEx_t *saved[4];
 static unsigned next;
 static int rtKernelLaunchWithFlagV2(const char *stub, uint32_t blocks, rtArgsEx_t *info,
                                     void *a, void *stream, int b, void *c) {
-    const unsigned grids[] = {16, 128, 128, 128}, args[] = {4, 7, 4, 8};
+    const unsigned grids[] = {16, GATE_BLOCKS, 128, 128}, args[] = {4, 7, 4, 8};
     if (!stub || !info || next >= 4 || a || b || c || (uintptr_t)stream != 80) return 11;
     if (blocks != grids[next] || info->argsSize != args[next] * sizeof(void *)) return 12;
     saved[next++] = info;
@@ -525,7 +528,8 @@ void *operand(unsigned i, unsigned k) { return ((void **)saved[i]->args)[k]; }
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("cc"), reason="Linux host C compiler")
-def test_real_c_launcher_retains_each_extent_without_rebuilding(lab, tmp_path):
+@pytest.mark.parametrize("tp,width,blocks", [(8, 64, 128), (4, 128, 256)])
+def test_real_c_launcher_retains_each_extent_without_rebuilding(lab, tmp_path, tp, width, blocks, request):
     source = Path(__file__).resolve().parents[2] / "native/int8_moe/launch.c"
     (tmp_path / "runtime").mkdir()
     (tmp_path / "runtime/kernel.h").write_text("")
@@ -542,6 +546,7 @@ def test_real_c_launcher_retains_each_extent_without_rebuilding(lab, tmp_path):
             "-Wno-unused-function",
             "-fPIC",
             "-shared",
+            f"-DGATE_BLOCKS={blocks}",
             "-I.",
             str(source),
             "-o",
@@ -557,16 +562,20 @@ def test_real_c_launcher_retains_each_extent_without_rebuilding(lab, tmp_path):
     assert lib.moe_init() == 0
     lib.operand.restype = ct.c_void_p
     commands = ct.create_string_buffer(lib.moe_record_bytes())
-    lab.reader(*live._case(3))
-    grid = lab.reader.graphs[16]
-    table = graph._record_experts(lib, commands, grid.n, 64, grid.tensors, 80)
+    reader = prompt.FixedPromptExpert(Experts(width), True, routes=lab.bank, site=0, vote=lab.vote, tp=tp)
+    request.addfinalizer(reader.close)
+    reader(*live._case(3))
+    grid = reader.graphs[16]
+    table = graph._record_experts(lib, commands, grid.n, width, grid.tensors, 80)
     indices = ((0, 7, 8, 13), (7, 8, 1, 3, 4, 9, 14), (9, 10, 11, 15), (10, 11, 1, 2, 5, 6, 12, 16))
     for i, layout in enumerate(indices):
         assert [lib.operand(i, k) for k in range(len(layout))] == [table[j] for j in layout]
     # The original pointer array may change; retained C descriptors may not.
     table[13] = None
     for n in (3, 16, 4, 15, 3):
-        lab.reader(*live._case(n))
+        reader(*live._case(n))
+        assert grid.params[1].tolist() == [n, 8, width, 2048, width // 16, 4]
+        assert grid.params[2].tolist() == [n * 8, width]
         assert [
             ct.c_int32.from_address(lib.operand(i, len(layout) - 1)).value for i, layout in enumerate(indices)
         ] == [n, n, 8 * n, n]

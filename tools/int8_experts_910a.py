@@ -245,7 +245,9 @@ class _RoutedCall:
         return self.result_type(routed_out=routed, expert_tokens=None)
 
 
-def _check_layer(layer, method_type):
+def _check_layer(layer, method_type, tp=8):
+    if type(tp) is not int or tp not in (4, 8):
+        raise ValueError("Expected TP4 or TP8 expert weights")
     if layer is None or type(layer.quant_method) is not method_type or "apply" in vars(layer.quant_method):
         raise ValueError("expected an unmodified Ascend unquantized expert method")
     if (
@@ -260,14 +262,15 @@ def _check_layer(layer, method_type):
     ):
         raise ValueError("requires bias-free TP-only SiLU experts without EPLB or shared routing")
     gu, down = layer.w13_weight, layer.w2_weight
+    width = 512 // tp
     if (
-        gu.shape != (_E, 128, _H)
-        or down.shape != (_E, _H, 64)
+        gu.shape != (_E, 2 * width, _H)
+        or down.shape != (_E, _H, width)
         or gu.device != down.device
         or gu.dtype != torch.float16
         or down.dtype != torch.float16
     ):
-        raise ValueError(f"expected TP8 FP16 expert shards, got {gu.shape} and {down.shape}")
+        raise ValueError(f"expected TP{tp} FP16 expert shards, got {gu.shape} and {down.shape}")
 
 
 def install_experts(model, library, pair):

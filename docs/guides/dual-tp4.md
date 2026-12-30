@@ -36,6 +36,8 @@ ASCEND_RT_VISIBLE_DEVICES=4,5,6,7 ./launcher.sh --profile "${profile:?}" --model
 
 这两个进程不共享请求状态，不需要 Mooncake 或 RDMA。检查各自的 `DECODE_OK`、输出长度和退出码。两组并行处理**不同请求**，不会将单请求解码速度自动翻倍。参见[首轮结果和主机内存需求](../validation/README.md#双副本)。
 
+如需核对真八位专家和词表，另见[四卡真八位副本](../experiments/fast036.md#四卡真八位副本)。该离线实验保留 FP16 参数，每卡还需约 7.66 GiB 的量化权重及缩放空间。默认启动器不启用它；两组回环验证使用的是 CPU，不是八卡实测。
+
 ## 预填充与解码分离
 
 ```mermaid

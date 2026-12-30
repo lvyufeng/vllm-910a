@@ -633,27 +633,13 @@ class _LiveInt8:
             self.closed = True
 
 
-def _attach_model(
-    stack, model, expert_library, head_library, verify, count, device_routes=False, fixed_prompt=False
-):
-    """Attach only to this model's processor and distinct local routed experts."""
-    from int8_experts_910a import Int8Experts, _check_layer
-    from int8_head_910a import Int8Head
+def _model_shards(model, count, tp):
+    """Validate every shard before doing any CPU copies or touching hooks."""
+    from int8_experts_910a import _check_layer
     from qwen4_trace import _dispatch_owner
-    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod, FusedExpertsResult
+    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
 
     _need_task_queue()
-    reader = ExpertReplay
-    reader_args = {}
-    if fixed_prompt:
-        if verify is not True or device_routes is not True:
-            raise ValueError("Fixed INT8 prompts require verified device routes")
-        if __package__:
-            from .ri_int8_prompt_910a import FixedPromptExpert, worker_vote
-        else:
-            from ri_int8_prompt_910a import FixedPromptExpert, worker_vote
-        reader = FixedPromptExpert
-        reader_args["vote"] = worker_vote()
     blocks = getattr(getattr(model, "model", None), "layers", None)
     if blocks is None or len(blocks) != count:
         raise ValueError(f"expected {count} Qwen4 layers")
@@ -669,10 +655,10 @@ def _attach_model(
         raise ValueError("expected an Ascend logits processor with a projection hook")
     if processor.projection_hook is not None or getattr(head, "projection_hook", None) is not None:
         raise ValueError("expected a free Ascend projection hook")
-    if getattr(head, "bias", None) is not None or head.tp_size != 8:
-        raise ValueError("INT8 model-RI requires a bias-free TP8 vocabulary head")
+    if getattr(head, "bias", None) is not None or head.tp_size != tp:
+        raise ValueError(f"INT8 model-RI requires a bias-free TP{tp} vocabulary head")
     weight = head.weight.detach()
-    if tuple(weight.shape) != (31040, 2048) or weight.dtype != torch.float16:
+    if tuple(weight.shape) != (248320 // tp, 2048) or weight.dtype != torch.float16:
         raise ValueError(f"unexpected Qwen4 local head shard: {tuple(weight.shape)}")
     device = weight.device
     if device.type != "npu" or device.index != torch.npu.current_device():
@@ -682,9 +668,41 @@ def _attach_model(
     if torch_npu.npu.get_soc_version() != 102:
         raise RuntimeError("INT8 model-RI requires an Ascend 910A worker")
     for layer in layers:
-        _check_layer(layer, AscendUnquantizedFusedMoEMethod)
+        _check_layer(layer, AscendUnquantizedFusedMoEMethod, tp)
         if layer.w13_weight.device != device or layer.w2_weight.device != device:
-            raise ValueError("expected TP8 routed expert weights on the target device")
+            raise ValueError(f"expected TP{tp} routed expert weights on the target device")
+    return layers, processor, head, weight
+
+
+def _install_shards(
+    stack,
+    shards,
+    expert_library,
+    head_library,
+    verify,
+    *,
+    device_routes,
+    fixed_prompt,
+    vote=None,
+    head_call=_HeadCall,
+):
+    from int8_experts_910a import Int8Experts
+    from int8_head_910a import Int8Head
+    from vllm_ascend.ops.fused_moe.routed_experts import FusedExpertsResult
+
+    layers, processor, head, weight = shards
+    device = weight.device
+    reader = ExpertReplay
+    reader_args = {}
+    if fixed_prompt:
+        if verify is not True or device_routes is not True or not callable(vote):
+            raise ValueError("Fixed INT8 prompts require verified device routes")
+        if __package__:
+            from .ri_int8_prompt_910a import FixedPromptExpert
+        else:
+            from ri_int8_prompt_910a import FixedPromptExpert
+        reader = FixedPromptExpert
+        reader_args.update(vote=vote, tp=head.tp_size)
     inner = ExitStack()
     try:
         head_op = Int8Head(weight.cpu(), head_library, device)
@@ -701,12 +719,12 @@ def _attach_model(
             )
             experts.append(op)
             if fixed_prompt:
-                reader_args["site"] = index if count == 40 else 40
+                reader_args["site"] = index if len(layers) == 40 else 40
             graph = reader(op, verify, routes=routes, **reader_args)
             inner.callback(graph.close)
             graphs.append(graph)
         original_hook = processor.projection_hook
-        head_hook = _HeadCall(head, head_replay, _HeadProjection(head, head_op))
+        head_hook = head_call(head, head_replay, _HeadProjection(head, head_op))
         hooks = []
 
         def restore():
@@ -731,6 +749,32 @@ def _attach_model(
     except BaseException:
         inner.close()
         raise
+
+
+def _attach_model(
+    stack, model, expert_library, head_library, verify, count, device_routes=False, fixed_prompt=False
+):
+    """Attach only to this model's processor and distinct local TP8 experts."""
+    _need_task_queue()
+    vote = None
+    if fixed_prompt:
+        if verify is not True or device_routes is not True:
+            raise ValueError("Fixed INT8 prompts require verified device routes")
+        if __package__:
+            from .ri_int8_prompt_910a import worker_vote
+        else:
+            from ri_int8_prompt_910a import worker_vote
+        vote = worker_vote()
+    return _install_shards(
+        stack,
+        _model_shards(model, count, 8),
+        expert_library,
+        head_library,
+        verify,
+        device_routes=device_routes,
+        fixed_prompt=fixed_prompt,
+        vote=vote,
+    )
 
 
 def attach(stack, runner, expert_library, head_library, verify, *, device_routes=False, fixed_prompt=False):

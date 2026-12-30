@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""One checked TP8 W8A8 prompt recording per layer, with a 16-row grid.
+"""One checked TP4/8 W8A8 prompt recording per layer, with a 16-row grid.
 
 Only the launch *grid* is padded. Each of the four kernels reads its own
 live extent from device memory and exits before touching inactive rows.
@@ -22,35 +22,60 @@ CAPACITY = 16
 _GUARD = -128
 
 
-def worker_vote():
+def worker_vote(size=8):
     from vllm.distributed import get_pp_group, get_tp_group
 
     tp = get_tp_group()
-    if tp.world_size != 8 or get_pp_group().world_size != 1 or tp.cpu_group is None:
-        raise ValueError("Fixed W8A8 prompt checks require a TP8 CPU group")
+    if size not in (4, 8) or tp.world_size != size or get_pp_group().world_size != 1 or tp.cpu_group is None:
+        raise ValueError(f"Fixed W8A8 prompt checks require a TP{size} CPU group")
+    group = tp.cpu_group
 
     def vote(tag):
-        gathered = [None] * 8
-        torch.distributed.all_gather_object(gathered, tag, group=tp.cpu_group)
-        return all(t == tag for t in gathered)
+        gathered = [None] * size
+        torch.distributed.all_gather_object(gathered, tag, group=group)
+        return tag is not None and all(t == tag for t in gathered)
 
     return vote
 
 
-def _parameters(n):
+def _parameters(n, width):
     # Mirror the local kernel contract independently of the eager op. In
     # particular the second quantizer sees K slots, not one row, per token.
-    if not 3 <= n <= CAPACITY:
-        raise ValueError("Expected 3..16 unchunked prompt rows")
-    return ([n, 2048], [n, 8, 64, 2048, 4, 4], [n * 8, 64], [n, 8, 64, 2048, 0])
+    if not 1 <= n <= CAPACITY or width not in (64, 128):
+        raise ValueError("Expected 1..16 rows of a TP4/8 expert shard")
+    return ([n, 2048], [n, 8, width, 2048, width // 16, 4], [n * 8, width], [n, 8, width, 2048, 0])
 
 
 def _layout(t):
     return t.data_ptr(), t.shape, t.dtype, t.device, t.stride()
 
 
-def _check_extent(params, n, device):
-    expected = _parameters(n)
+def _workspace(op, width):
+    # Eager and decode can be the first to touch these buffers. Check their
+    # widths before any raw submission, not just on the prompt graph.
+    tensors = (op.xz, op.sx, op.act, op.az, op.sa)
+    expected = (
+        ((16, 64, 16, 32), torch.int8),
+        ((16, 8), torch.float32),
+        ((128, width), torch.float16),
+        ((128, width // 32, 16, 32), torch.int8),
+        ((128, 8), torch.float32),
+    )
+    if len({t.data_ptr() for t in (*op.packed, *tensors)}) != 9 or any(
+        t.shape != shape
+        or t.dtype != dtype
+        or t.device != op.device
+        or not t.is_contiguous()
+        or t.storage_offset()
+        or t.data_ptr() % 32
+        for t, (shape, dtype) in zip(tensors, expected, strict=True)
+    ):
+        raise ValueError("Unexpected fixed INT8 expert workspace")
+    return tuple(map(_layout, (*op.packed, *tensors)))
+
+
+def _check_extent(params, n, device, width):
+    expected = _parameters(n, width)
     if len(params) != len(expected) or any(
         t.dtype != torch.int32
         or t.device != device
@@ -68,11 +93,12 @@ class _Grid:
 
     def __init__(self, op, ids, weights):
         self.op, self.lib = op, op.lib
+        self.width = op.width
         self.ids, self.weights = ids, weights
         self.x = weights.new_zeros((CAPACITY, 2048))
         self.out = torch.empty_like(self.x)
         self.scratch = tuple(torch.empty_like(t) for t in self.eager_scratch())
-        self.params = tuple(ids.new_tensor(p) for p in _parameters(CAPACITY))
+        self.params = tuple(ids.new_empty((len(p),)) for p in _parameters(CAPACITY, self.width))
         self.tensors = self.buffers()
         self.layout = tuple(map(_layout, self.tensors))
         if (
@@ -105,7 +131,7 @@ class _Grid:
         current = self.buffers()
         if (
             self.op.lib is not self.lib
-            or self.op.width != 64
+            or self.op.width != self.width
             or self.layout != tuple(map(_layout, current))
             or any(t is not saved for t, saved in zip(current, self.tensors, strict=True))
             or (hasattr(self, "pointers") and tuple(self.pointers) != tuple(t.data_ptr() for t in current))
@@ -127,7 +153,7 @@ class _Grid:
     def check_inputs(self, x, weights, ids):
         self.check_storage()
         n = len(x)
-        _check_extent(self.params, n, self.op.device)
+        _check_extent(self.params, n, self.op.device, self.width)
         for dst, src in ((self.ids, ids), (self.weights, weights.half()), (self.x, x)):
             actual = dst.cpu()
             if not ri._bitwise_equal(actual[:n], src) or actual[n:].count_nonzero():
@@ -168,11 +194,19 @@ class FixedPromptExpert(ri.ExpertReplay):
 
     fixed_prompt = True
 
-    def __init__(self, op, verify, *, routes, site, vote, record=None):
-        if verify is not True or op.width != 64 or not isinstance(routes, ri.DeviceRoutes):
-            raise ValueError("Fixed INT8 prompts need checked TP8 device routes")
+    def __init__(self, op, verify, *, routes, site, vote, record=None, tp=8):
+        if (
+            verify is not True
+            or tp not in (4, 8)
+            or op.width != 512 // tp
+            or not isinstance(routes, ri.DeviceRoutes)
+            or not callable(vote)
+        ):
+            raise ValueError("Fixed INT8 prompts need matching TP4/8 device routes")
         super().__init__(op, verify, record=record, routes=routes)
         self.site, self.vote = site, vote
+        self.width = op.width
+        self.workspace = _workspace(op, self.width)
         self.shapes = Counter()
         self.prompt_replays = self.tail_checks = self.changes = 0
         self.previous = None
@@ -185,8 +219,6 @@ class FixedPromptExpert(ri.ExpertReplay):
         first = CAPACITY not in self.graphs
         grid = _Grid(self.op, *staged) if first else self.graphs[CAPACITY]
         grid.check_storage()
-        if n in self.op.params:
-            _check_extent(self.op.params[n], n, self.op.device)
         # The reference also prepares the four parameter tensors at exactly n.
         reference = self.op(x, weights, ids)
         grid.stage(x, *staged)
@@ -228,6 +260,10 @@ class FixedPromptExpert(ri.ExpertReplay):
             if x.ndim != 2 or not 1 <= len(x) <= CAPACITY:
                 raise ValueError("Expected 1..16 fixed INT8 rows")
             n = len(x)
+            if self.op.width != self.width or _workspace(self.op, self.width) != self.workspace:
+                raise RuntimeError("Changed fixed INT8 expert width or workspace")
+            if n in self.op.params:
+                _check_extent(self.op.params[n], n, self.op.device, self.width)
             run = self._prompt if n > 2 else super().__call__
             result = run(x, topk_weights, topk_ids)
             # Same logical routes on all shards, including the bit pattern

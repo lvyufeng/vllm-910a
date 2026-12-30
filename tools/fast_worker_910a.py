@@ -8,7 +8,8 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 
 
-_FIXED_INT8 = {"ri_int8_prompt_routes": False, "ri_int8_mtp_prompt_routes": True}
+_TP4_INT8 = "ri_int8_tp4_prompt_routes"
+_FIXED_INT8 = {"ri_int8_prompt_routes": False, "ri_int8_mtp_prompt_routes": True, _TP4_INT8: False}
 _INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes", *_FIXED_INT8}
 _ORDERED_PAIRS = {"ordered_pair_int8", "native_pair_int8"}
 _INT8_PAIRS = {"pair_int8", *_ORDERED_PAIRS}
@@ -98,6 +99,12 @@ def add_options(parser):
         help="Replay TP8 W8A8 experts and vocabulary projection for the target and optional k=1 draft",
     )
     group.add_argument(
+        "--ri-int8-tp4",
+        nargs=2,
+        metavar=("EXPERT_DSO", "HEAD_DSO"),
+        help="One TP4 AR replica with fixed W8A8 prompts, device routes and vocabulary; use alone with --check-fast",
+    )
+    group.add_argument(
         "--ri-device-routes",
         action="store_true",
         help="With --ri-int8, validate device-resident int32 expert IDs and weights before each launch",
@@ -134,10 +141,20 @@ def add_options(parser):
     )
 
 
+def _tp4_devices():
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").split(",")
+    if len(visible) != 4 or len(set(visible)) != 4 or not set(visible) <= set("01234567"):
+        raise ValueError("TP4 W8A8 requires four distinct ASCEND_RT_VISIBLE_DEVICES from 0..7")
+    return tuple(map(int, visible))
+
+
 def configuration(args):
     from pathlib import Path
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
+    tp4 = args.ri_int8_tp4 is not None
+    if tp4 and (args.ri_int8 is not None or args.tp_size != 4 or args.mtp or args.check_fast is not True):
+        raise ValueError("Use --ri-int8-tp4 alone with TP4 AR and --check-fast")
     if args.ri_device_routes and args.ri_int8 is None:
         raise ValueError("--ri-device-routes requires --ri-int8")
     if args.ri_int8_prompt and (not args.ri_device_routes or not args.check_fast):
@@ -182,6 +199,7 @@ def configuration(args):
         or args.ri_projection
         or args.ri_bridge
         or args.tbe_fa is not None
+        or tp4
         or args.ri_int8 is not None
         or args.ri_fused_gdn_tail is not None
         or args.check_segment
@@ -230,19 +248,30 @@ def configuration(args):
         ):
             raise ValueError("--ri-prompt requires 2..16 unchunked AR rows, TP4/8, and no fused GDN")
         options["ri_prompt"] = True
-    if args.ri_int8 is not None:
+    if args.ri_int8 is not None or tp4:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         if args.max_num_batched_tokens > 16 or not all(
             1 <= len(prompt) <= args.max_num_batched_tokens for prompt in prompts
         ):
             raise ValueError("Use unchunked prompts of 1..16 tokens and a batch budget <=16")
-        if args.tp_size != 8 or "moe" in options or "ri_experts" in options:
+        if tp4 and options:
+            raise ValueError("TP4 W8A8 is an exclusive AR check")
+        if not tp4 and (args.tp_size != 8 or "moe" in options or "ri_experts" in options):
             raise ValueError("--ri-int8 requires TP8 without FP16 expert hooks")
-        expert, head = map(Path, args.ri_int8)
+        expert, head = map(Path, args.ri_int8_tp4 if tp4 else args.ri_int8)
         if any(p.suffix != ".so" or not p.is_file() for p in (expert, head)) or expert.samefile(head):
-            raise ValueError("--ri-int8 requires two distinct trusted local .so files (experts, head)")
-        key = "ri_int8_mtp" if args.mtp else "ri_int8"
-        options[key + ("_routes" if args.ri_device_routes else "")] = (str(expert.resolve()), str(head.resolve()))
+            flag = "--ri-int8-tp4" if tp4 else "--ri-int8"
+            raise ValueError(f"{flag} requires two distinct trusted local .so files (experts, head)")
+        if tp4:
+            _tp4_devices()
+            if any(len(p) < 3 for p in prompts):
+                raise ValueError("TP4 W8A8 requires 3..16 row prompts")
+            key = _TP4_INT8
+        else:
+            key = "ri_int8_mtp" if args.mtp else "ri_int8"
+            if args.ri_device_routes:
+                key += "_routes"
+        options[key] = (str(expert.resolve()), str(head.resolve()))
     if args.ri_qsa:
         options["ri_qsa"] = True
     if args.ri_projection:
@@ -354,6 +383,8 @@ def configuration(args):
         if set(options) - {reader, "ri_prompt"} or any(len(p) < 3 for p in prompts):
             raise ValueError("Use fixed INT8 prompts with 3..16 rows and no other hooks except AR --ri-prompt")
         options["ri_int8_mtp_prompt_routes" if args.mtp else "ri_int8_prompt_routes"] = options.pop(reader)
+    if tp4 and set(options) != {_TP4_INT8}:
+        raise ValueError("TP4 W8A8 is an exclusive AR check")
     return options
 
 
@@ -800,12 +831,24 @@ def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
     )
 
 
-def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows=None):
+def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows=None, output_rows=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
         raise RuntimeError("Incomplete acceleration reports from TP workers")
     if any(set(report) != set(options) for report in reports.values()):
         raise RuntimeError("Missing acceleration path in worker reports")
+    tp4_counts = {}
+    if _TP4_INT8 in options:
+        if tp != 4 or len(options) != 1 or verify is not True:
+            raise RuntimeError("Expected exactly one verified TP4 W8A8 path")
+        if __package__:
+            from .ri_int8_tp4_910a import checked_counts
+        else:
+            from ri_int8_tp4_910a import checked_counts
+        devices = _tp4_devices()
+        for rank, report in reports.items():
+            prior = previous[rank][_TP4_INT8] if previous else {}
+            tp4_counts[rank] = checked_counts(report[_TP4_INT8], rank, prior, output_rows, devices)
     for rank, report in reports.items():
         for name, stats in report.items():
             last = previous[rank][name]["calls"] if previous else 0
@@ -938,7 +981,11 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                     raise RuntimeError(f"Incomplete INT8 pair comparison on rank {rank}: {stats}")
             if name in _INT8:
                 prior = previous[rank][name] if previous else {}
-                if tp != 8 or stats != reports[0][name]:
+                if name == _TP4_INT8:
+                    stats = tp4_counts[rank]
+                    if stats != tp4_counts[0]:
+                        raise RuntimeError(f"Inconsistent TP4 INT8 coverage on rank {rank}")
+                elif tp != 8 or stats != reports[0][name]:
                     raise RuntimeError(f"Inconsistent TP8 INT8 coverage on rank {rank}: {stats}")
                 if name in _FIXED_INT8 and (
                     verify is not True
@@ -1051,6 +1098,8 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        if _TP4_INT8 in options and len(options) != 1:
+            raise ValueError("TP4 W8A8 is an exclusive AR check")
         for name in _FIXED_INT8.keys() & options.keys():
             from pathlib import Path
 
@@ -1061,12 +1110,14 @@ class FastWorker:
                 or ("ri_prompt" in options and options["ri_prompt"] is not True)
                 or not isinstance(paths, (tuple, list))
                 or len(paths) != 2
-                or not all(isinstance(p, str) and p.endswith(".so") and Path(p).is_file() for p in paths)
-                or Path(paths[0]).samefile(paths[1])
-            ):
-                raise ValueError(
-                    "Fixed INT8 prompts require verified TP8 execution and two distinct local libraries"
+                or not all(isinstance(p, str) and p.endswith(".so") for p in paths)
+                # Run local TP4 path checks inside the preflight vote.
+                or (
+                    name != _TP4_INT8
+                    and (not all(Path(p).is_file() for p in paths) or Path(paths[0]).samefile(paths[1]))
                 )
+            ):
+                raise ValueError("Fixed INT8 prompts require verification and two distinct local libraries")
         if "ri_fused_gdn_tail" in options:
             if verify is not True or len(options) != 1:
                 raise ValueError("The fused GDN tail requires exclusive verified execution")
@@ -1103,7 +1154,9 @@ class FastWorker:
             raise ValueError("The prompt graph conflicts with fused GDN")
         import torch_npu
 
-        if os.environ.get("TASK_QUEUE_ENABLE") != "0" or torch_npu.npu.get_soc_version() != 102:
+        if _TP4_INT8 not in options and (
+            os.environ.get("TASK_QUEUE_ENABLE") != "0" or torch_npu.npu.get_soc_version() != 102
+        ):
             raise RuntimeError("Explicit execution requires a 910A worker with TASK_QUEUE_ENABLE=0")
         ops = {}
         with ExitStack() as stack:
@@ -1158,6 +1211,10 @@ class FastWorker:
                     from ri_pages_910a import attach
 
                     ops[name] = attach(stack, self.model_runner.get_model(), path, verify)
+                elif name == _TP4_INT8:
+                    from ri_int8_tp4_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, *path, verify, rank=self.rank)
                 elif name in _INT8:
                     mtp = name.removesuffix("_routes") == "ri_int8_mtp" or _FIXED_INT8.get(name)
                     installer = "attach_mtp" if mtp else "attach"
