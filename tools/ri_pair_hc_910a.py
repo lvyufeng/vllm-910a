@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Synthetic ordered TP8 pair: fuse four delayed HC sites alongside GDN and W8A8.
+"""Ordered TP8 pair: fuse four delayed HC sites alongside GDN and W8A8.
 
 The sums already belong to the enclosing graph, so record only combine + norm.
 No global HC hook and no request storage. Each site owns its native operands.
@@ -82,19 +82,23 @@ class _Site(native.FusedRegion):
         ):
             raise RuntimeError("Changed native HC pair operands")
 
+    def checked_reference(self, pending):
+        hidden, block, injection = pending
+        if injection.storage_offset() or not injection.is_contiguous():
+            raise ValueError("Expected an independent compact live HC injection")
+        result = self.reference(hidden, block, injection)
+        # Freeze all six operands, not just the final normalized output.
+        values = (*pending, self.weight.float(), *result)
+        self.expected = tuple(t.detach().to("cpu", copy=True) for t in values)
+        self.eager_checks = 0
+        return result
+
     def live(self, pending, agree):
         errors = []
         try:
-            hidden, block, injection = pending
-            if injection.storage_offset() or not injection.is_contiguous():
-                raise ValueError("Expected an independent compact live HC injection")
-            result = self.reference(hidden, block, injection)
+            result = self.checked_reference(pending)
             if self.oracle.stats()["max_abs_error"] > MAX_ABS:
                 raise RuntimeError("Fused HC exceeded the synthetic absolute error bound")
-            # Freeze all six operands, not just the final normalized output.
-            values = (*pending, self.weight.float(), *result)
-            self.expected = tuple(t.detach().to("cpu", copy=True) for t in values)
-            self.eager_checks = 0
         except (ValueError, RuntimeError) as exc:
             errors.append(str(exc))
         failed = agree(errors)
@@ -130,8 +134,8 @@ class _Site(native.FusedRegion):
         for t in self.operands[:-1]:
             t.fill_(float("nan"))
 
-    def audit(self):
-        if self.eager_checks != 2:
+    def audit(self, expected_checks=2):
+        if self.eager_checks != expected_checks:
             return "private eager operands or result"
         if self.params.cpu().tolist() != self.param_values:
             return "shape parameters"

@@ -57,12 +57,14 @@ def _live(graph):
 
 
 @contextmanager
-def _record(stream, region, fault=None):
+def _record(stream, region, fault=None, *, before_capture=None):
     # Drive the two ABI submissions separately. Re-evaluate the torch body
     # on CPU for each replay, but execute the two native calls only through
     # the pointer tables saved during capture, never from the live reader.
     region.execution = NS(npu_stream=70)
     region.compute()
+    if before_capture is not None:
+        before_capture()
     region.capture_stream = NS(npu_stream=80)
     stream.npu_stream = 80
     try:

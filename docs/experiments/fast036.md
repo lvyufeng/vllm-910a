@@ -411,6 +411,31 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 timeout -k 15s 750s ./run.sh -m probe_
 - **普通与融合 HC**：合成参考即时调用同步融合核，先与普通实现对照，再由八卡投票。除了库的原有判据，这组固定合成输入还要求最大绝对差不超过 `0.02`，单独报告 `hc_pair_max_abs`，不与单片段的 `hc_max_abs` 混用。
 - **同算法的三条路径**：两次私有即时、两次回放与合成参考的残差输入、分支输出、注入、缩放、残差结果、归一化结果均须逐位一致。每次回放前用 NaN 覆盖私有写区。预期 `synthetic_fused_gdn_hc_pair_per_rank` 在上一节的计数之外，每卡两种行数合计 8 个 HC 录制描述符、32 次合成参考及普通实现对照、64 次私有即时和 64 次回放核对。这里只验证组合方式、页隔离和数值，不测整模精度或吞吐。
 
+#### 在目标第 4、5 层对照原生双层图
+
+**仅完成 CPU 模拟和八进程回环验证，尚无这条路径的 910A 或真实权重结果。** [工作进程双层对照](../../tools/ri_native_pair_910a.py)保留原层的普通 GDN、HC 和已经开启的 W8A8 路径。上游仍写自己的缓存、产生两个返回三元组和下一步输入。只有私有图在两层内同时录制原生 GDN、四处融合 HC、两份 W8A8 路由专家及四次 TP 求和。私有图用固定求和顺序重算投影，每层核对 18 份中间值，不把原层投影或专家输出作为图输入。**两层的选路仍来自上游**，不是根据私有激活重新选路。
+
+仅在已独占分配的 TP8 上运行。先通过单卡设备路由、上文带 `--pair-hc` 的合成预检，以及同一模型的 `--check-pair-int8` 和 `--check-ordered-pair-int8` 检查。下例沿用 `mtp` 数组和 `gdn_out`，使用四个不同的可信本地库（GDN 需录制接口，HC 需 v2 接口）。AR 对照去掉公共参数中的 `--mtp`。提示和交错提示分别为 3–16 行，单请求完整输入；不要并用其他加速、跟踪、PD 或草稿诊断开关。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
+pair_args=("${mtp[@]}" --interleave-ids 96328 102357 96878 --repeat 2
+           --ri-int8 "$PWD/build/int8_moe/lib910a_moe.so" "$PWD/build/int8_head/lib910a_head.so"
+           --ri-device-routes --check-fast)
+./run.sh tools/probe.py "${pair_args[@]}" --check-ordered-pair-int8 || exit 1
+./run.sh tools/probe.py "${pair_args[@]}" --check-native-pair-int8 \
+    "${gdn_out:?}/lib910a_gdn.so" "$PWD/build/fused_hc/lib910a_hc.so"
+```
+
+核对 `FAST_STATS` 中各卡的 `native_pair_int8`，区分三类结果：
+
+1. **相同私有输入的算子误差。** 首次私有即时执行比较融合 GDN 与普通 FP32 递推（绝对容差 `2e-3`、相对容差 `1e-2`），融合 HC 与普通实现（绝对、相对容差均为 `2e-2`）。`gdn_max_abs_raw`、`gdn_max_abs_prefix`、`hc_pair_max_abs` 是各卡累计最大绝对差，不套用合成数据的绝对门限。
+2. **私有执行是否可复现。** 两次私有即时计算和两次回放须逐字节一致。每步有 2 份已核验路由快照、2 次回放、72 次中间值核对、8 次 HC 核对、8 次注入核对、2 次原层输出及所选页隔离检查。每个解码输入行另核对 4 次原始 FP32 输出和 4 个存储精度的状态列。回放直接核对舍入前的每个状态前缀。单、双行都命中时每卡有 2 张双层图、6 个 GDN 和 8 个 HC 录制描述符。预热、录制不计为回放。
+3. **与上游的差异。** `live_eager` 和 `live_ri` 必须一致，允许非零；`eager_repeat`、`eager_ri` 和 `ri_repeat` 必须为零。`frozen=0` 不意味着整模等价。私有图不写入请求页，比较失败即停止诊断，不撤销上游本身的缓存写入。仅去掉 `--check-native-pair-int8` 和两个库参数会保留已开启的真八位路径；移除全部实验选项并重启才恢复默认执行。
+
+可在内存充足的 CPU 主机显式运行 `python -m pytest -q tests/cpu/check_ri_native_pair_gloo.py`。测试用不同分片、两组真实 Gloo 求和及模拟设备发射，检查连续双行、单行尾步、换页及第二列恢复。只翻转一个分片的首列 FP32 最低位时，八进程均在下一次回放前终止。此检查不验证 HCCL 或设备内核，不使用诊断耗时估算吞吐。
+
 ### 八卡草稿后半段定序对照
 
 [草稿对照工具](../../tools/ri_draft_910a.py)从草稿 QSA 门控后的本地 512 维输入开始，单图包含输出投影和归约、HC 合并与混合、路由和共享专家、第二次归约、末端 HC 混合。它只在草稿实例上暂存本步输入，原始投影、两次 HC 调用及其返回值都保留。嵌入、QSA 索引和缓存更新、词表投影、采样、接受和回滚不在这张图里。

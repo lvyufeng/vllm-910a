@@ -36,6 +36,10 @@ class Library(FakeLibrary):
 
 @pytest.fixture
 def rig(monkeypatch, tmp_path):
+    return make_rig(monkeypatch, tmp_path)
+
+
+def make_rig(monkeypatch, tmp_path):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     library = Library()
     mod = load_overlay("models/qwen4_exp/fused_hc_910a.py")

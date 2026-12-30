@@ -37,6 +37,7 @@ def copy_bundle(stage, runtime, cfg):
         "ri_ordered_pair_910a",
         "ri_pair_gdn_910a",
         "ri_pair_hc_910a",
+        "ri_native_pair_910a",
         "ri_order_910a",
         "ri_draft_910a",
         "ri_draft_int8_910a",

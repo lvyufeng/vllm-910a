@@ -271,15 +271,14 @@ class SegmentCheck:
     def _check_ordered(self, region, replay, expected):
         _accumulate(self.drift, _check_private(region, replay, expected, self.agree))
 
-    def enter(self, original, **kwargs):
+    def _stage(self, kwargs):
         if self.closed or self.pending is not None:
             raise RuntimeError("Inactive or reentrant segment verification")
         ctx = self.context()
         layers = [b.linear_attn for b in self.blocks]
         meta = [self.metadata(ctx.attn_metadata[layer.prefix], ctx) for layer in layers]
         if all(md.num_prefills for md in meta):
-            self.prefills += 1
-            return original(**kwargs)
+            return ctx, None, None, None
         inputs = _inputs(kwargs)
         n = len(inputs[0])
         if n not in (1, 2) or any(not torch.is_tensor(x) or x.ndim != 2 or len(x) != n for x in inputs):
@@ -293,6 +292,13 @@ class SegmentCheck:
         else:
             region, replay = self.region_type(self.blocks, values, self.reduce, self.execute), None
         region.stage(values)
+        return ctx, steps, region, replay
+
+    def enter(self, original, **kwargs):
+        ctx, steps, region, replay = self._stage(kwargs)
+        if steps is None:
+            self.prefills += 1
+            return original(**kwargs)
         boundary = self._live(region, 0, original, kwargs)
         self.pending = ctx, steps, region, replay, boundary
         return boundary
@@ -312,9 +318,20 @@ class SegmentCheck:
             raise RuntimeError("Delayed HC tuple or context changed between adjacent blocks")
         result = self._live(region, 1, original, kwargs)
         n = len(result[0])
+        expected = [(*triple, *step[3]) for triple, step in zip((boundary, result), steps, strict=True)]
+        replay = self._verify_pair(region, replay, expected, steps)
+        self.graphs[n] = region, replay
+        slots = tuple(s[0] for s in steps)
+        self.remaps += int(self.last is not None and self.last != slots)
+        self.last = slots
+        self.second_column += steps[0][1]
+        self.calls += 1
+        self.rows += n
+        return result
+
+    def _verify_pair(self, region, replay, expected, steps):
         if replay is None:
             replay = self.stack.enter_context(self.record(region))
-        expected = [(*triple, *step[3]) for triple, step in zip((boundary, result), steps, strict=True)]
         if self.ordered:
             self._check_ordered(region, replay, expected)
         elif self.observe:
@@ -326,15 +343,10 @@ class SegmentCheck:
                 local = region.compare(expected)
                 errors = self.agree(local)
                 if errors or local:
-                    raise RuntimeError(f"Segment replay differs from eager, rows={n}: {errors or local}")
-        self.graphs[n] = region, replay
-        slots = tuple(s[0] for s in steps)
-        self.remaps += int(self.last is not None and self.last != slots)
-        self.last = slots
-        self.second_column += steps[0][1]
-        self.calls += 1
-        self.rows += n
-        return result
+                    raise RuntimeError(
+                        f"Segment replay differs from eager, rows={len(region.inputs[0])}: {errors or local}"
+                    )
+        return replay
 
     def stats(self):
         if self.pending is not None:
@@ -441,7 +453,7 @@ def _domain(stack, tp):
     return reduce, context, agree
 
 
-def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8=None):
+def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8=None, fused_pair=None):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.attention import gdn_910a as gdn
@@ -473,6 +485,8 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8
             from ri_pair_int8_910a import Int8Check, checked_hooks
         hooks = checked_hooks(blocks, live_int8)
     _validate(blocks, tp.world_size, hooks=hooks)
+    if fused_pair is not None and not (ordered and hooks is not None):
+        raise ValueError("Native pair requires an ordered check with verified TP8 routes")
     if cuts and (observe or ordered):
         raise ValueError("Live projection inputs are exclusive to the cut comparison")
     reduce, context, agree = _domain(stack, tp)
@@ -491,6 +505,12 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8
         else:
             from ri_ordered_pair_910a import OrderedInt8Check, ordered_pair_executor
         checker = partial(OrderedInt8Check, hooks=hooks)
+        if fused_pair is not None:
+            if __package__:
+                from .ri_native_pair_910a import factory
+            else:
+                from ri_native_pair_910a import factory
+            checker = factory(blocks, hooks, hc_910a, gdn, *fused_pair)
         execute = ordered_pair_executor(blocks, hc_910a, gdn)
     elif ordered:
         if __package__:

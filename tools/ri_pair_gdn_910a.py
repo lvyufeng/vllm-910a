@@ -208,6 +208,26 @@ class Recurrence:
             store_prefix(i, step.column)
         return torch.cat([step.raw for step in self.steps])
 
+    def checked_reference(self, controller, initial, operands):
+        # This is a worker control, not the small synthetic absolute bound.
+        try:
+            result, (final, raw, columns) = self.driver.fused._compare_pair(
+                controller,
+                self.driver.gdn,
+                initial,
+                *operands,
+                record_steps=True,
+                atol=2e-3,
+                rtol=1e-2,
+                commit=True,
+            )
+        except self.driver.fused._Unsupported as exc:
+            raise RuntimeError(f"Unsupported native GDN reference: {exc}") from exc
+        if not result["passed"] or len(columns) != self.n or not ordered.segment._bitwise_equal(final, columns[-1]):
+            raise RuntimeError(f"Ordinary and native FP32 recurrence disagree: {result}")
+        self.expect(initial, operands, raw, columns)
+        return result, raw, columns
+
     def reference(self, state, q, k, v, decay, beta, *, store_prefix):
         initial = state.clone()
         columns = []
@@ -262,7 +282,10 @@ class _Pair(ordered._Pair):
     def __init__(self, *args, driver):
         super().__init__(*args)
         for i, sample in enumerate(self.samples):
-            sample.ssm = Recurrence(driver, sample.rows, self.inputs[4 + 2 * i])
+            # A live snapshot may use FP16 storage. Never round intermediate
+            # prefixes to the page dtype or pass the snapshot to the raw ABI.
+            template = self.inputs[4 + 2 * i]
+            sample.ssm = Recurrence(driver, sample.rows, torch.empty_like(template, dtype=torch.float32))
 
     def stage(self, values):
         super().stage(values)

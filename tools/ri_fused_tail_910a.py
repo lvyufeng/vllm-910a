@@ -98,13 +98,7 @@ class _Region(tail._TailRegion):
             history = conv[offset : offset + 3]
             window, y = self.gdn._conv_output(layer, self.gdn._conv_module(layer), history, x, self.n)
             operands = self.gdn._prepare_qkv(layer, y, b, a, 4, 2, 128, 128)
-            initial = state.float()
-            result, (final, raw, columns) = driver.fused._compare_pair(
-                driver.eager, self.gdn, initial, *operands, record_steps=True, atol=2e-3, rtol=1e-2, commit=True
-            )
-            if not result["passed"] or len(columns) != self.n or not tail.pages._bitwise_equal(final, columns[-1]):
-                raise RuntimeError(f"Ordinary and native FP32 recurrence disagree: {result}")
-            self.ssm.expect(initial, operands, raw, columns)
+            result, raw, columns = self.ssm.checked_reference(driver.eager, state.float(), operands)
             self.max_raw = max(self.max_raw, result["max_abs_output"])
             self.max_prefix = max(self.max_prefix, result["max_abs_store"])
         except (ValueError, RuntimeError, driver.fused._Unsupported) as exc:

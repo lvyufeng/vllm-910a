@@ -49,7 +49,7 @@ class _StreamBound:
 
 
 @contextmanager
-def _record(region):
+def _record(region, *, before_capture=None):
     if os.environ.get("TASK_QUEUE_ENABLE") != "0" or region.device.type != "npu":
         raise RuntimeError("Explicit model-RI needs TASK_QUEUE_ENABLE=0 on a 910A worker")
     region.bind_stream()
@@ -64,6 +64,8 @@ def _record(region):
     # All staging, executions and output copies stay ordered on this one stream.
     region.compute()  # initialize any lazy kernels before the persistent stream
     stream.synchronize()
+    if before_capture is not None:
+        before_capture()
     with model_ri(_Acl(), record, stream, sync_each=False) as execute:
         if not keep.tensors:
             raise RuntimeError("No torch operations recorded for model-RI")

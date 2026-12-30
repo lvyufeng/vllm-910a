@@ -9,9 +9,11 @@ from functools import partial
 
 
 _INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes"}
-_INT8_PAIRS = {"pair_int8", "ordered_pair_int8"}
+_ORDERED_PAIRS = {"ordered_pair_int8", "native_pair_int8"}
+_INT8_PAIRS = {"pair_int8", *_ORDERED_PAIRS}
+_NATIVE_ERRORS = {"gdn_max_abs_raw", "gdn_max_abs_prefix", "hc_pair_max_abs"}
 # Per step: live products read by the graph, intermediate checks across both replays.
-_PAIR_COUNTS = {"pair_cuts": (16, 40), "pair_int8": (14, 44), "ordered_pair_int8": (0, 72)}
+_PAIR_COUNTS = {"pair_cuts": (16, 40), "pair_int8": (14, 44), **dict.fromkeys(_ORDERED_PAIRS, (0, 72))}
 _BRIDGES = {"ri_bridge", "ri_fused_bridge", "ri_joined_bridge"}
 _LIBRARIES = {
     "hc": "vllm_ascend.models.qwen4_exp.fused_hc_910a",
@@ -60,6 +62,12 @@ def add_options(parser):
         "--check-ordered-pair-int8",
         action="store_true",
         help="Check a private TP8 fixed-order W8A8 pair with live routes; report upstream drift separately",
+    )
+    group.add_argument(
+        "--check-native-pair-int8",
+        nargs=2,
+        metavar=("GDN_DSO", "HC_DSO"),
+        help="Check private native GDN, HC and W8A8 on target layers 4/5 with verified TP8 device routes",
     )
     group.add_argument(
         "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
@@ -172,6 +180,7 @@ def configuration(args):
         or args.check_pair_cuts
         or args.check_pair_int8
         or args.check_ordered_pair_int8
+        or args.check_native_pair_int8 is not None
         or args.check_ordered_segment
         or args.check_draft_suffix
         or args.check_draft_int8
@@ -263,19 +272,23 @@ def configuration(args):
         ):
             raise ValueError("Use --check-pair-cuts alone with --check-fast, TP4/8 and 3..16 unchunked rows")
         options["pair_cuts"] = True
-    if args.check_pair_int8 or args.check_ordered_pair_int8:
+    pairs = [key for key in _INT8_PAIRS if getattr(args, "check_" + key) not in (None, False)]
+    if pairs:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         required = "ri_int8_mtp_routes" if args.mtp else "ri_int8_routes"
         if (
             set(options) != {required}
-            or (args.check_pair_int8 and args.check_ordered_pair_int8)
+            or len(pairs) != 1
             or not args.check_fast
             or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
         ):
             raise ValueError(
                 "Select one INT8 pair check with --ri-int8, --ri-device-routes, --check-fast and 3..16 unchunked rows"
             )
-        options["ordered_pair_int8" if args.check_ordered_pair_int8 else "pair_int8"] = required
+        if pairs[0] == "native_pair_int8":
+            options[pairs[0]] = _native_paths(args.check_native_pair_int8, options[required])
+        else:
+            options[pairs[0]] = required
     if args.check_ordered_segment:
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-ordered-segment alone with --check-fast and TP4/TP8")
@@ -341,6 +354,20 @@ def _tail_paths(paths):
     return str(pages.resolve()), str(gdn.resolve())
 
 
+def _native_paths(paths, readers):
+    from pathlib import Path
+
+    if any(not isinstance(group, (list, tuple)) or len(group) != 2 for group in (paths, readers)):
+        raise ValueError("Expected GDN, HC and two INT8 libraries")
+    values = (*paths, *readers)
+    if not all(isinstance(v, str) and v.endswith(".so") and Path(v).is_file() for v in values):
+        raise ValueError("The native pair requires trusted local .so files")
+    files = [Path(v).resolve(strict=True) for v in values]
+    if any(p.samefile(q) for i, p in enumerate(files) for q in files[:i]):
+        raise ValueError("The native pair requires four distinct libraries")
+    return tuple(map(str, files[:2]))
+
+
 @contextmanager
 def session(engine, options, tp, verify):
     """Release every responding worker even when generation or validation fails."""
@@ -371,14 +398,15 @@ def session(engine, options, tp, verify):
 def _valid_observation(name, stats, baseline, last):
     # Rank-local differences are the measurement, not an equality verdict.
     def summary(report):
-        return {key: value for key, value in report.items() if key != "drift"}
+        skip = {"drift"} | (_NATIVE_ERRORS if name == "native_pair_int8" else set())
+        return {key: value for key, value in report.items() if key not in skip}
 
     if summary(stats) != summary(baseline):
         return False
     drift, calls = stats.get("drift", {}), stats["calls"]
     if not drift or not all(math.isfinite(d["max_abs"]) and d["max_abs"] >= 0 for d in drift.values()):
         return False
-    if name in ("segment_drift", "ordered_segment", "draft_suffix", "draft_int8", "ordered_pair_int8"):
+    if name in ("segment_drift", "ordered_segment", "draft_suffix", "draft_int8", *_ORDERED_PAIRS):
         ordered = name != "segment_drift"
         if name in ("draft_suffix", "draft_int8"):
             if stats["graphs"] != 1 + int(calls < stats["rows"] < 2 * calls):
@@ -539,6 +567,104 @@ def _draft_int8_coverage(stats, prior, report, prompt_rows):
     )
 
 
+def _pair_reader(options, name):
+    if name != "native_pair_int8":
+        return options[name]
+    return "ri_int8_mtp_routes" if "ri_int8_mtp_routes" in options else "ri_int8_routes"
+
+
+def _native_pair_coverage(stats, prior, reader, report, prompt_rows):
+    counts = {
+        "calls",
+        "rows",
+        "verify_calls",
+        "prefills",
+        "prefill_rows",
+        "graphs",
+        "remaps",
+        "second_column",
+        "replays",
+        "internal_checks",
+        "frozen",
+        "state_checks",
+        "route_snapshots",
+        "routed_checks",
+        "eager_experts",
+        "isolation_checks",
+        "injection_checks",
+        "gdn_descriptors",
+        "gdn_checked_segments",
+        "gdn_eager_rows",
+        "gdn_raw_checks",
+        "hc_descriptors",
+        "hc_replay_checks",
+        "hc_ordinary_checks",
+        "hc_eager_calls",
+    }
+    if set(stats) != counts | _NATIVE_ERRORS | {"drift"} or any(
+        type(stats[k]) is not int or stats[k] < prior.get(k, 0) for k in counts
+    ):
+        return False
+    if any(
+        type(stats[k]) not in (int, float) or not math.isfinite(stats[k]) or stats[k] < prior.get(k, 0)
+        for k in _NATIVE_ERRORS
+    ):
+        return False
+    calls, rows = stats["calls"], stats["rows"]
+    added = calls - prior.get("calls", 0)
+    # Even a rank-local upstream difference is cumulative evidence. A later
+    # request must not erase an earlier difference or fabricate progress.
+    drift = stats["drift"]
+    if not isinstance(drift, dict):
+        return False
+    for name, item in drift.items():
+        last = prior.get("drift", {}).get(name, {})
+        if not isinstance(item, dict) or set(item) != {"changed", "max_abs", "components"}:
+            return False
+        changed, maximum, components = item["changed"], item["max_abs"], item["components"]
+        if (
+            type(changed) is not int
+            or type(maximum) not in (int, float)
+            or not math.isfinite(maximum)
+            or not isinstance(components, dict)
+            or bool(changed) != bool(components)
+            or maximum < last.get("max_abs", 0)
+            or not last.get("components", {}).keys() <= components.keys()
+        ):
+            return False
+        delta = changed - last.get("changed", 0)
+        if not 0 <= delta <= added or (not delta and maximum != last.get("max_abs", 0)):
+            return False
+        if any(
+            not isinstance(k, str)
+            or not k.startswith(("4.", "5."))
+            or type(n) is not int
+            or not 0 <= n - last.get("components", {}).get(k, 0) <= delta
+            for k, n in components.items()
+        ):
+            return False
+    # The original blocks still run, using these same target readers for
+    # prompts too. Do not attribute the independent draft rows to this pair.
+    experts = report[reader]
+    return (
+        type(prompt_rows) is int
+        and 3 <= prompt_rows <= 16
+        and stats["prefill_rows"] - prior.get("prefill_rows", 0) == prompt_rows
+        and experts.get("rows") == 40 * (rows + stats["prefill_rows"])
+        and 1 <= experts.get("route_graphs", 0) - stats["graphs"] <= stats["prefills"]
+        and (reader != "ri_int8_routes" or (rows == calls and not stats["second_column"]))
+        and added <= rows - prior.get("rows", 0) <= 2 * added
+        and stats["second_column"] - prior.get("second_column", 0) <= added
+        and stats["remaps"] - prior.get("remaps", 0) <= added
+        and stats["isolation_checks"] == stats["gdn_checked_segments"] == 2 * calls
+        and stats["injection_checks"] == stats["hc_eager_calls"] == stats["hc_replay_checks"] == 8 * calls
+        and stats["hc_ordinary_checks"] == 4 * calls
+        and stats["hc_descriptors"] == 4 * stats["graphs"]
+        and stats["gdn_descriptors"] == 2 * (int(rows < 2 * calls) + 2 * int(rows > calls))
+        and stats["gdn_raw_checks"] == stats["gdn_eager_rows"] == 4 * rows
+    )
+
+
 def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
     # Absolute errors are rank-local measurements. Every count is replicated.
     errors = {"max_abs_raw", "max_abs_prefix"}
@@ -676,6 +802,19 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                     or stats != reports[0][name]
                 ):
                     raise RuntimeError(f"Incomplete GDN prompt coverage on rank {rank}: {stats}")
+            if name == "native_pair_int8" and (
+                verify is not True
+                or tp != 8
+                or _pair_reader(options, name) not in report
+                or not _native_pair_coverage(
+                    stats,
+                    previous[rank][name] if previous else {},
+                    _pair_reader(options, name),
+                    report,
+                    prompt_rows,
+                )
+            ):
+                raise RuntimeError(f"Incomplete native pair coverage on rank {rank}: {stats}")
             if (name == "segment" or name in _PAIR_COUNTS) and (
                 not verify
                 or not 1 <= stats["graphs"] <= min(calls, 2)
@@ -685,7 +824,7 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                 or stats["prefills"] <= (previous[rank][name]["prefills"] if previous else 0)
                 or (
                     not _valid_observation(name, stats, reports[0][name], last)
-                    if name == "ordered_pair_int8"
+                    if name in _ORDERED_PAIRS
                     else stats != reports[0][name]
                 )
             ):
@@ -700,16 +839,18 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                 or stats.get("state_checks") != 4 * stats["rows"]
             ):
                 raise RuntimeError(f"Incomplete live-input comparison on rank {rank}: {stats}")
-            if name in _INT8_PAIRS and (
-                tp != 8
-                or options[name] not in ("ri_int8_routes", "ri_int8_mtp_routes")
-                or set(report) != {name, options[name]}
-                or stats.get("route_snapshots") != 2 * calls
-                or stats.get("routed_checks") != 4 * calls
-                or (name == "ordered_pair_int8" and stats.get("eager_experts") != 4 * calls)
-                or report[options[name]]["calls"] != 40 * (calls + stats["prefills"])
-            ):
-                raise RuntimeError(f"Incomplete INT8 pair comparison on rank {rank}: {stats}")
+            if name in _INT8_PAIRS:
+                reader = _pair_reader(options, name)
+                if (
+                    tp != 8
+                    or reader not in ("ri_int8_routes", "ri_int8_mtp_routes")
+                    or set(report) != {name, reader}
+                    or stats.get("route_snapshots") != 2 * calls
+                    or stats.get("routed_checks") != 4 * calls
+                    or (name in _ORDERED_PAIRS and stats.get("eager_experts") != 4 * calls)
+                    or report[reader]["calls"] != 40 * (calls + stats["prefills"])
+                ):
+                    raise RuntimeError(f"Incomplete INT8 pair comparison on rank {rank}: {stats}")
             if name in _INT8:
                 prior = previous[rank][name] if previous else {}
                 if tp != 8 or stats != reports[0][name]:
@@ -834,12 +975,15 @@ class FastWorker:
         ):
             raise ValueError("The INT8 draft suffix requires only verified MTP device routes")
         for name in _INT8_PAIRS & options.keys():
+            reader = _pair_reader(options, name)
             if (
-                not verify
-                or options[name] not in ("ri_int8_routes", "ri_int8_mtp_routes")
-                or set(options) != {name, options[name]}
+                verify is not True
+                or reader not in ("ri_int8_routes", "ri_int8_mtp_routes")
+                or set(options) != {name, reader}
             ):
                 raise ValueError("The INT8 pair requires only matching verified device routes")
+            if name == "native_pair_int8":
+                pair_libs = _native_paths(options[name], options[reader])
         observe = {"segment_drift", "prefill_shapes"}
         if observe & options.keys() and (verify or not options.keys() <= observe):
             raise ValueError("Use read-only drift observations without accelerator hooks")
@@ -861,9 +1005,12 @@ class FastWorker:
                 elif name in _INT8_PAIRS:
                     from ri_segment_910a import attach
 
-                    live = ops[path]
-                    target = live.target if path == "ri_int8_mtp_routes" else live
-                    mode = {"ordered": True} if name == "ordered_pair_int8" else {"cuts": True}
+                    reader = _pair_reader(options, name)
+                    live = ops[reader]
+                    target = live.target if reader == "ri_int8_mtp_routes" else live
+                    mode = {"ordered": True} if name in _ORDERED_PAIRS else {"cuts": True}
+                    if name == "native_pair_int8":
+                        mode["fused_pair"] = pair_libs
                     ops[name] = attach(stack, self.model_runner, live_int8=target, **mode)
                 elif name in ("segment", "segment_drift", "ordered_segment", "pair_cuts"):
                     from ri_segment_910a import attach
