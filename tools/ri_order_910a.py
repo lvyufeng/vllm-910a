@@ -94,10 +94,13 @@ class _Mix:
             self.down = _Linear(owner.input_mix_weight_down_block_inject, 260, 8192, padding=12)
         self.up = _Linear(owner.input_mix_weight_up, 8192, 256)
 
-    def components(self, pending):
-        hidden, norm = self.hc.hc_combine_norm(
-            *pending, self.owner.hc_norm.weight, self.owner.config.rms_norm_eps, 4
-        )
+    def components(self, pending, *, combine=None):
+        if combine is None:
+            hidden, norm = self.hc.hc_combine_norm(
+                *pending, self.owner.hc_norm.weight, self.owner.config.rms_norm_eps, 4
+            )
+        else:
+            hidden, norm = combine(pending)
         down = low = self.down(norm)
         injection = None
         if not self.final:

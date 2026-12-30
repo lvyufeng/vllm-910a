@@ -104,14 +104,21 @@ class FusedRegion(bridge._Region):
         # The private sum and FP32 weight conversion are on the same stream as
         # the raw kernel. Do not borrow eager scratch or synchronize in capture.
         self.outputs[0].copy_(self.reduce(self.local_shard()))
-        self.scale.copy_(self.weight)
+        self.submit_hc(self)
+
+    def submit_hc(self, region):
+        """Record just the HC operation when the enclosing region owns the sum."""
         stream = torch.npu.current_stream(self.device).npu_stream
-        if stream == self.execution.npu_stream:
+        capture = getattr(region, "capture_stream", None)
+        if capture is not None and capture.npu_stream == region.execution.npu_stream:
+            raise RuntimeError("HC recording stream must differ from the execution stream")
+        if stream == region.execution.npu_stream:
             command = self.warmup
-        elif stream == self.capture_stream.npu_stream:
+        elif capture is not None and stream == capture.npu_stream:
             command = self.command
         else:
             raise RuntimeError("Unexpected native HC bridge recording stream")
+        self.scale.copy_(self.weight)
         rc = self.oracle._lib.hc_bridge_record_v2(command, ct.sizeof(command), self.n, self.pointers, 7, stream)
         if rc:
             raise RuntimeError(f"hc_bridge_record_v2 failed: {rc}")

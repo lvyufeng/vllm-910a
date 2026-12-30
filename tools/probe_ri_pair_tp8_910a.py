@@ -18,11 +18,13 @@ import torch.nn.functional as F
 if __package__:
     from . import ri_ordered_pair_910a as ordered_pair
     from . import ri_pair_gdn_910a as fused_pair
+    from . import ri_pair_hc_910a as fused_hc
     from . import ri_pair_int8_910a as pair
     from .probe_ri_pages_910a import pool
 else:
     import ri_ordered_pair_910a as ordered_pair
     import ri_pair_gdn_910a as fused_pair
+    import ri_pair_hc_910a as fused_hc
     import ri_pair_int8_910a as pair
     from probe_ri_pages_910a import pool
 
@@ -228,9 +230,12 @@ def _block(index, rank, reader, eager, *, ordered=False):
     )
 
 
-def _live(hc, gdn, block, md, snapshots, **kwargs):
-    def mix(mixer, pending):
-        hidden, norm = hc.hc_combine_norm(*pending, mixer.hc_norm.weight, 1e-6, 4)
+def _live(hc, gdn, block, md, snapshots, *, combines=(None, None), **kwargs):
+    def mix(mixer, pending, combine):
+        if combine is None:
+            hidden, norm = hc.hc_combine_norm(*pending, mixer.hc_norm.weight, 1e-6, 4)
+        else:
+            hidden, norm = combine(pending)
         down = mixer.input_mix_weight_down_block_inject
         low = down(norm)[:, :256]
         injection = down.injection.to(norm.device, copy=True)
@@ -240,13 +245,13 @@ def _live(hc, gdn, block, md, snapshots, **kwargs):
         return hidden, hc.hc_gate_mix(norm, gate, 4), injection
 
     layer = block.linear_attn
-    hidden, x, inj = mix(block.attn_hyper_connection, pair.segment._inputs(kwargs))
+    hidden, x, inj = mix(block.attn_hyper_connection, pair.segment._inputs(kwargs), combines[0])
     qkv, z = layer.in_proj_qkvz(x).split((1024, 512), -1)
     b, a = layer.in_proj_ba(x).chunk(2, -1)
     core = x.new_empty((len(x), 4, 128))
     gdn.forward_core_910a(layer, qkv, b, a, core, z=z.view_as(core), metadata=md)
     attention, _ = layer.out_proj(core.flatten(1))
-    hidden, x, inj = mix(block.mlp_hyper_connection, (hidden, attention, inj))
+    hidden, x, inj = mix(block.mlp_hyper_connection, (hidden, attention, inj), combines[1])
     result = hidden, block.mlp(x), inj
     snapshots.append((result, block.raw.to("cpu", copy=True)))
     return result
@@ -326,9 +331,11 @@ def _step(check, hc, gdn, draw, n, request, resume):
     return injection_checks
 
 
-def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False, driver=None):
+def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False, driver=None, hc_driver=None):
     if driver is not None and (not ordered or driver.gdn is not gdn):
         raise ValueError("Fused GDN requires the synthetic ordered pair and the matching GDN module")
+    if hc_driver is not None and (driver is None or hc_driver.hc is not hc):
+        raise ValueError("Fused HC requires the synthetic fused GDN pair and the matching HC module")
     ctx = NS(attn_metadata={})
     device = ops[0].device
     with ExitStack() as stack:
@@ -343,6 +350,8 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False, driver=No
         if driver is not None:
             stack.enter_context(driver.synthetic_reference(agree))
             checker = partial(fused_pair.FusedCheck, driver=driver)
+        if hc_driver is not None:
+            checker = partial(fused_hc.CombinedCheck, driver=driver, hc_driver=hc_driver)
         execute = (
             ordered_pair.ordered_pair_executor(blocks, hc, gdn)
             if ordered
@@ -364,7 +373,7 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False, driver=No
         checks = sum(_step(check, hc, gdn, draw, *step) for step in _STEPS)
         stats = check.stats()
         stats["injection_checks"] = checks
-        if not complete(stats, ordered, driver is not None) or bank.stats() != dict(
+        if not complete(stats, ordered, driver is not None, hc_driver is not None) or bank.stats() != dict(
             route_checks=16, route_audits=16, route_rows=24, route_graphs=2
         ):
             raise RuntimeError(f"Incomplete two-block coverage: {stats}, {bank.stats()}")
@@ -410,9 +419,20 @@ GDN_EXPECTED = dict(
     gdn_raw_checks=48,
 )
 GDN_ERRORS = ("gdn_max_abs_raw", "gdn_max_abs_prefix")
+COMBINED_EXPECTED = dict(
+    GDN_EXPECTED,
+    hc_descriptors=8,
+    hc_live_calls=32,
+    hc_ordinary_checks=32,
+    hc_eager_calls=64,
+    hc_replay_checks=64,
+)
+COMBINED_ERRORS = (*GDN_ERRORS, "hc_pair_max_abs")
 
 
-def complete(stats, ordered, fused):
+def complete(stats, ordered, fused, combined=False):
+    if combined and not fused:
+        return False
     if not fused:
         return stats == (ORDERED_EXPECTED if ordered else EXPECTED)
     if not ordered or not isinstance(stats, dict):
@@ -422,4 +442,9 @@ def complete(stats, ordered, fused):
         value = counts.pop(key, None)
         if type(value) not in (float, int) or not 0 <= value <= fused_pair.MAX_ABS or not isfinite(value):
             return False
+    if combined:
+        value = counts.pop("hc_pair_max_abs", None)
+        if type(value) not in (float, int) or not 0 <= value <= fused_hc.MAX_ABS or not isfinite(value):
+            return False
+        return counts == COMBINED_EXPECTED
     return counts == GDN_EXPECTED

@@ -24,7 +24,7 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, faul
     _exercise_pair(monkeypatch, ordered, fault)
 
 
-def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
+def _exercise_pair(monkeypatch, ordered, fault, make_driver=None, make_hc_driver=None):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     stream = NS(npu_stream=70)
     npu = NS(
@@ -71,6 +71,9 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
             if driver is not None:
                 for sample in region.samples:
                     driver.install_replay(sample.ssm)
+                    if hc_driver is not None:
+                        for site in sample.hc_sites:
+                            hc_driver.install_replay(site)
             count = 0
 
             def run():
@@ -89,6 +92,10 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
                         step.source[0, 0, 0] += 1
                     if fault == "padding":
                         step.beta[7] = 1
+                    if fault == "hc-padding":
+                        region.samples[1].hc_sites[0].padded[-1] = 1
+                    if fault == "hc-scale":
+                        region.samples[0].hc_sites[1].scale[0] += 1
                 if fault == "page":
                     region.blocks[0].raw[0, 0] = 12
                 if fault == "route":
@@ -105,21 +112,33 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
     hc = load_overlay("models/qwen4_exp/hc_910a.py")
     gdn = load_overlay("attention/gdn_910a.py")
     driver = make_driver(gdn) if make_driver else None
+    hc_driver = make_hc_driver(hc) if make_hc_driver else None
     votes = []
 
     def agree(errors):
         votes.append(errors)
         if fault == "gdn-peer" and len(votes) == 9:
             return {4: ["raw peer mismatch"]}
+        if fault == "hc-peer" and len(votes) == 14:
+            return {7: ["HC peer mismatch"]}
         return {5: ["isolation"]} if fault == "peer" and len(votes) == 7 else {}
 
     def verify():
         try:
             return probe.verify(
-                hc, gdn, 3, ops, lambda x: x * 8, lambda x: x.mul_(8), agree, ordered=ordered, driver=driver
+                hc,
+                gdn,
+                3,
+                ops,
+                lambda x: x * 8,
+                lambda x: x.mul_(8),
+                agree,
+                ordered=ordered,
+                driver=driver,
+                hc_driver=hc_driver,
             )
         finally:
-            assert gdn._fused_ssm is None
+            assert gdn._fused_ssm is None and hc._hook is None
 
     if fault:
         if fault == "coverage":
@@ -137,6 +156,9 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
                 "prefix": "raw replay mismatch.*block 5: native state at token 0",
                 "padding": "raw replay mismatch.*block 5: padded gate at token 1",
                 "gdn-peer": "raw replay mismatch.*raw peer mismatch",
+                "hc-peer": "HC replay mismatch.*HC peer mismatch",
+                "hc-padding": "HC replay mismatch.*5.attn: nonzero injection padding",
+                "hc-scale": "HC replay mismatch.*4.mlp: recorded operands",
             }[fault]
             if ordered
             else "isolation|differs from eager|Incomplete two-block"
@@ -151,7 +173,7 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
         if driver is None:
             assert stats == (probe.ORDERED_EXPECTED if ordered else probe.EXPECTED)
         else:
-            assert probe.complete(stats, True, True)
+            assert probe.complete(stats, True, True, hc_driver is not None)
             assert stats["gdn_descriptors"] == 6 and stats["gdn_raw_checks"] == 48
             assert stats["gdn_live_rows"] == 24 and stats["gdn_eager_rows"] == 48
             assert max(stats[k] for k in probe.GDN_ERRORS) < 1e-5
@@ -161,7 +183,7 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
         assert stats["routed_checks"] == 32 and stats["replays"] == 16
         assert stats["injection_checks"] == 32
         assert stats["rows"] == 12 and stats["second_column"] == 3 and stats["remaps"] == 6
-        assert len(votes) == (80 if driver else 56) and not any(votes)
+        assert len(votes) == (120 if hc_driver else 80 if driver else 56) and not any(votes)
         assert all(op.calls == 8 and len(op.lib.calls) == 4 for op in ops)
     assert readers and all(r.closed and r.routes.closed for r in readers)
 

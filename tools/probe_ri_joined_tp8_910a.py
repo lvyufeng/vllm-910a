@@ -257,6 +257,9 @@ def _worker(rank, directory, args):
                 extra = {}
                 if args.pair_gdn is not None:
                     extra["driver"] = pair_probe.fused_pair.load(gdn_910a, args.pair_gdn)
+                combined = getattr(args, "pair_hc", False)
+                if combined:
+                    extra["hc_driver"] = pair_probe.fused_hc.load(hc_910a, args.hc)
                 result["pair"] = pair_probe.verify(
                     hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered, **extra
                 )
@@ -267,6 +270,8 @@ def _worker(rank, directory, args):
                 # Fused recurrence adds two live pre-commit checks and one
                 # raw-vector vote after both replays.
                 pair_votes = 10 if args.pair_gdn is not None else 7
+                if combined:
+                    pair_votes += 5  # four live HC checks and one joint replay audit
                 if votes != 10 + 8 * pair_votes or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
                     raise RuntimeError("Unexpected pair votes or Python HCCL submissions")
             _check_mappings(args.home)
@@ -275,9 +280,11 @@ def _worker(rank, directory, args):
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)
 
 
-def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False, *, timed=False):
+def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False, *, combined=False, timed=False):
     if check_pair and timed:
         raise ValueError("Do not time a two-block check")
+    if combined and not fused:
+        raise ValueError("Fused HC requires fused GDN in the synthetic pair")
     if (ordered_pair and not check_pair) or (check_pair and layer is not None) or (fused and not ordered_pair):
         raise ValueError("Pair checks require synthetic shards")
     expected = pair_probe.ORDERED_EXPECTED if ordered_pair else pair_probe.EXPECTED
@@ -286,6 +293,9 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
     if fused:
         label, expected = "synthetic_fused_gdn_pair_per_rank", pair_probe.GDN_EXPECTED
         maxima = dict.fromkeys(pair_probe.GDN_ERRORS, 0.0)
+    if combined:
+        label, expected = "synthetic_fused_gdn_hc_pair_per_rank", pair_probe.COMBINED_EXPECTED
+        maxima = dict.fromkeys(pair_probe.COMBINED_ERRORS, 0.0)
     results, timings = [], []
     for rank in range(TP):
         report = json.loads((directory / f"rank-{rank}.json").read_bytes())
@@ -294,7 +304,7 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
             timings.append(report.pop("timings", None))
         if check_pair:
             pair = report.pop("pair", None)
-            if not pair_probe.complete(pair, ordered_pair, fused):
+            if not pair_probe.complete(pair, ordered_pair, fused, combined):
                 raise RuntimeError(f"Incomplete two-block report from rank {rank}")
             for key in maxima:
                 maxima[key] = max(maxima[key], pair[key])
@@ -333,6 +343,9 @@ def main(argv=None):
         "--ordered-pair", action="store_true", help="With --check-pair, recompute projections and shared experts"
     )
     parser.add_argument("--pair-gdn", type=Path, help="Trusted GDN RI library; requires --ordered-pair")
+    parser.add_argument(
+        "--pair-hc", action="store_true", help="Also fuse four HC sites using --hc; requires --pair-gdn"
+    )
     source.add_argument("--model", type=Path, help="Trusted local snapshot with regular safetensors files")
     parser.add_argument("--layer", type=int, help="Target layer 0..39, only with --model (default 0)")
     parser.add_argument("--int8-moe", type=Path, required=True, help="Trusted local W8A8 expert library")
@@ -346,6 +359,8 @@ def main(argv=None):
         parser.error("--ordered-pair requires --check-pair and --synthetic")
     if args.pair_gdn is not None and not args.ordered_pair:
         parser.error("--pair-gdn requires --ordered-pair, --check-pair and --synthetic")
+    if args.pair_hc and args.pair_gdn is None:
+        parser.error("--pair-hc requires --pair-gdn")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
         parser.error("Use one standalone process, not a distributed launcher")
     if os.getenv("ASCEND_RT_VISIBLE_DEVICES") != "0,1,2,3,4,5,6,7" or os.getenv("TASK_QUEUE_ENABLE") != "0":
@@ -377,6 +392,7 @@ def main(argv=None):
             args.check_pair,
             args.ordered_pair,
             args.pair_gdn is not None,
+            combined=args.pair_hc,
             timed=args.time_joined,
         )
     print("RI_JOINED_TP8_OK", json.dumps(summary, allow_nan=False), flush=True)

@@ -31,15 +31,17 @@ def ordered_pair_executor(blocks, hc, gdn):
         raise ValueError("Expected two different TP8 blocks with sharded shared experts")
     plans = {id(b): order._OrderedBlock(b, hc, experts=order._OrderedShared) for b in blocks}
 
-    def execute(block, pending, history, state, reduce, expert, *, recurrence=None):
+    def execute(block, pending, history, state, reduce, expert, *, recurrence=None, combines=(None, None)):
         plan = plans[id(block)]
-        hidden, x, inj, norm, activated, down, up = plan.attn_mix.components(pending)
+        hidden, x, inj, norm, activated, down, up = plan.attn_mix.components(pending, combine=combines[0])
         qkvz, ba = plan.qkvz(x), plan.ba(x)
         core, updates = segment._attention_core(
             gdn, block.linear_attn, history, state, qkvz, ba, x.dtype, recurrence=recurrence
         )
         attn = reduce(plan.out(core))
-        hidden, mlp, inj, norm2, activated2, down2, up2 = plan.mlp_mix.components((hidden, attn, inj))
+        hidden, mlp, inj, norm2, activated2, down2, up2 = plan.mlp_mix.components(
+            (hidden, attn, inj), combine=combines[1]
+        )
         shared = plan.experts.shared(mlp)
         routed = expert(mlp)
         local = shared + routed
