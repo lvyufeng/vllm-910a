@@ -155,11 +155,11 @@ class HeadReplay:
 class _RouteRegion(_StreamBound):
     """Check the exact buffers later consumed by native expert kernels."""
 
-    def __init__(self, ids):
+    def __init__(self, ids, rows):
         self.device = ids.device
-        self.ids = ids.new_empty(ids.shape)
-        self.raw = ids.new_empty(ids.shape, dtype=torch.float32)
-        self.weights = ids.new_empty(ids.shape, dtype=torch.float16)
+        self.ids = ids.new_empty((rows, 8))
+        self.raw = ids.new_empty(self.ids.shape, dtype=torch.float32)
+        self.weights = ids.new_empty(self.ids.shape, dtype=torch.float16)
         self.valid = ids.new_zeros((), dtype=torch.float32)
         self.layout = tuple((t, t.data_ptr(), t.shape, t.dtype) for t in self.buffers())
         if self.device.type == "npu":
@@ -184,8 +184,15 @@ class _RouteRegion(_StreamBound):
                 or not t.is_contiguous()
             ):
                 raise RuntimeError("INT8 routing storage changed after recording")
-        self.ids.copy_(ids)
-        self.raw.copy_(weights)
+        if len(ids) == len(self.ids):
+            self.ids.copy_(ids)
+            self.raw.copy_(weights)
+        else:
+            # A short prompt following a longer one must not inherit routes.
+            self.ids.zero_()
+            self.raw.zero_()
+            self.ids[: len(ids)].copy_(ids)
+            self.raw[: len(ids)].copy_(weights)
 
     def compute(self):
         self.weights.copy_(self.raw)
@@ -202,9 +209,10 @@ class DeviceRoutes:
     any expert kernel can dereference a route-dependent address.
     """
 
-    def __init__(self, device, *, record=None):
+    def __init__(self, device, *, record=None, fixed_prompt=False):
         _need_task_queue()
         self.device, self.record = device, record or _record
+        self.fixed_prompt = fixed_prompt
         self.graphs = {}
         self.stack = ExitStack()
         self.calls = self.rows = self.audits = 0
@@ -227,22 +235,29 @@ class DeviceRoutes:
         ):
             raise ValueError("Device routes require [1..16,8] int32 IDs and FP16/FP32 weights")
         n = len(ids)
-        if n not in self.graphs:
-            region = _RouteRegion(ids)
+        capacity = 16 if self.fixed_prompt and n > 2 else n
+        if self.fixed_prompt and check is not True:
+            raise RuntimeError("Fixed INT8 prompt routes require verification")
+        if capacity not in self.graphs:
+            region = _RouteRegion(ids, capacity)
             region.stage(ids, weights)
             replay = self.stack.enter_context(self.record(region))
-            self.graphs[n] = region, replay
+            self.graphs[capacity] = region, replay
         else:
-            region, replay = self.graphs[n]
+            region, replay = self.graphs[capacity]
             region.stage(ids, weights)
         # A skipped replay must not reuse a previous passing verdict.
         region.valid.zero_()
         replay()
-        if region.valid.item() != ids.numel():
+        if region.valid.item() != capacity * 8:
             raise ValueError("Invalid INT8 device route: out-of-range ID or non-finite FP16 weight")
         if check:
-            if not _bitwise_equal(region.ids, ids) or not _bitwise_equal(region.weights, weights.half()):
+            checked_ids = region.ids if n == capacity else region.ids[:n]
+            checked_weights = region.weights if n == capacity else region.weights[:n]
+            if not _bitwise_equal(checked_ids, ids) or not _bitwise_equal(checked_weights, weights.half()):
                 raise RuntimeError("Staged INT8 routes differ from the upstream tensors")
+            if capacity > n and any(t.cpu()[n:].count_nonzero() for t in (region.ids, region.raw, region.weights)):
+                raise RuntimeError("Nonzero fixed INT8 route padding")
             self.audits += 1
         self.calls += 1
         self.rows += n
@@ -369,9 +384,12 @@ class ExpertReplay:
     """One local expert graph per row count. First replay and optional later checks use eager INT8."""
 
     MAX_ROWS = 16
+    fixed_prompt = False
 
     def __init__(self, op, verify=False, *, record=None, routes=None):
         _need_task_queue()
+        if getattr(routes, "fixed_prompt", False) != self.fixed_prompt:
+            raise ValueError("INT8 prompt and route bank modes must match")
         self.op = op
         self.stream = op.stream
         self.routes = routes
@@ -390,7 +408,10 @@ class ExpertReplay:
         if not hasattr(lib, "moe_record"):
             raise RuntimeError("INT8 expert library has no moe_record entry")
         _setup_experts_lib(lib)
-        commands = ct.create_string_buffer(lib.moe_record_bytes())
+        size = lib.moe_record_bytes()
+        if not 0 < size <= 4096:
+            raise RuntimeError("Invalid W8A8 recording descriptor size")
+        commands = ct.create_string_buffer(size)
 
         def submit(stream):
             graph.pointers = _record_experts(lib, commands, graph.n, op.width, graph.tensors, stream)
@@ -516,11 +537,18 @@ class _RoutedCall:
     def __call__(self, layer, x, topk_weights, topk_ids, shared_experts=None, shared_experts_input=None):
         if not self.installed:
             raise RuntimeError("Inactive INT8 expert hook")
-        if layer is not self.layer or shared_experts is not None or shared_experts_input is not None:
-            raise RuntimeError("expected only the target layer's routed contribution")
-        if getattr(layer, "_ascend_moe_lora_context", None) is not None:
-            raise RuntimeError("INT8 routed experts cannot run with LoRA")
-        if x.ndim != 2 or not 1 <= len(x) <= self.graph.MAX_ROWS:
+        try:
+            if layer is not self.layer or shared_experts is not None or shared_experts_input is not None:
+                raise RuntimeError("expected only the target layer's routed contribution")
+            if getattr(layer, "_ascend_moe_lora_context", None) is not None:
+                raise RuntimeError("INT8 routed experts cannot run with LoRA")
+        except RuntimeError:
+            if self.graph.fixed_prompt:
+                self.graph.reject()
+            raise
+        # The verified fixed-grid reader must also vote on invalid shapes;
+        # never send a single rank to the fallback before that rendezvous.
+        if not self.graph.fixed_prompt and (x.ndim != 2 or not 1 <= len(x) <= self.graph.MAX_ROWS):
             self.graph.fallbacks += 1
             return self.original(layer, x, topk_weights, topk_ids, None, None)
         routed = self.graph(x, topk_weights, topk_ids)
@@ -586,7 +614,15 @@ class _LiveInt8:
             if any(g.routes is not routes for g in self.graphs):
                 raise RuntimeError("Inconsistent INT8 route ownership")
             result.update(routes.stats())
-        return {key: int(value) for key, value in result.items()}
+        counts = {key: int(value) for key, value in result.items()}
+        if routes is not None and routes.fixed_prompt:
+            if self.closed or any(
+                g.closed or not h.installed or (h.calls, h.rows) != (g.calls, g.rows)
+                for g, h in zip(self.graphs, self.hooks, strict=True)
+            ):
+                raise RuntimeError("Missing verified fixed INT8 reader")
+            counts.update(self.graphs[0].prompt_stats(self.graphs))
+        return counts
 
     def close(self):
         if self.closed:
@@ -597,7 +633,9 @@ class _LiveInt8:
             self.closed = True
 
 
-def _attach_model(stack, model, expert_library, head_library, verify, count, device_routes=False):
+def _attach_model(
+    stack, model, expert_library, head_library, verify, count, device_routes=False, fixed_prompt=False
+):
     """Attach only to this model's processor and distinct local routed experts."""
     from int8_experts_910a import Int8Experts, _check_layer
     from int8_head_910a import Int8Head
@@ -605,6 +643,17 @@ def _attach_model(stack, model, expert_library, head_library, verify, count, dev
     from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod, FusedExpertsResult
 
     _need_task_queue()
+    reader = ExpertReplay
+    reader_args = {}
+    if fixed_prompt:
+        if verify is not True or device_routes is not True:
+            raise ValueError("Fixed INT8 prompts require verified device routes")
+        if __package__:
+            from .ri_int8_prompt_910a import FixedPromptExpert, worker_vote
+        else:
+            from ri_int8_prompt_910a import FixedPromptExpert, worker_vote
+        reader = FixedPromptExpert
+        reader_args["vote"] = worker_vote()
     blocks = getattr(getattr(model, "model", None), "layers", None)
     if blocks is None or len(blocks) != count:
         raise ValueError(f"expected {count} Qwen4 layers")
@@ -641,17 +690,19 @@ def _attach_model(stack, model, expert_library, head_library, verify, count, dev
         head_op = Int8Head(weight.cpu(), head_library, device)
         head_replay = HeadReplay(head_op, verify)
         inner.callback(head_replay.close)
-        routes = DeviceRoutes(head_op.device) if device_routes else None
+        routes = DeviceRoutes(head_op.device, fixed_prompt=fixed_prompt) if device_routes else None
         if routes is not None:
             # Unwind expert readers before releasing their shared operands.
             inner.callback(routes.close)
         experts, graphs = [], []
-        for layer in layers:
+        for index, layer in enumerate(layers):
             op = Int8Experts(
                 layer.w13_weight.detach().cpu(), layer.w2_weight.detach().cpu(), expert_library, device
             )
             experts.append(op)
-            graph = ExpertReplay(op, verify, routes=routes)
+            if fixed_prompt:
+                reader_args["site"] = index if count == 40 else 40
+            graph = reader(op, verify, routes=routes, **reader_args)
             inner.callback(graph.close)
             graphs.append(graph)
         original_hook = processor.projection_hook
@@ -682,12 +733,14 @@ def _attach_model(stack, model, expert_library, head_library, verify, count, dev
         raise
 
 
-def attach(stack, runner, expert_library, head_library, verify, *, device_routes=False):
+def attach(stack, runner, expert_library, head_library, verify, *, device_routes=False, fixed_prompt=False):
     """Install W8A8 experts and vocabulary graphs on a TP8 AR target only."""
     _need_task_queue()
     if getattr(runner, "speculator", None) is not None:
         raise ValueError("Use the paired INT8 path for speculative workers")
-    return _attach_model(stack, runner.get_model(), expert_library, head_library, verify, 40, device_routes)
+    return _attach_model(
+        stack, runner.get_model(), expert_library, head_library, verify, 40, device_routes, fixed_prompt
+    )
 
 
 class _Speculative:
@@ -700,7 +753,7 @@ class _Speculative:
         return stats
 
 
-def attach_mtp(stack, runner, expert_library, head_library, verify, *, device_routes=False):
+def attach_mtp(stack, runner, expert_library, head_library, verify, *, device_routes=False, fixed_prompt=False):
     """TP8 Qwen4 k=1: share upstream parameters, never mutable replay buffers.
 
     Keep vLLM's sampling, draft execution, verification and all-gathers intact.
@@ -719,7 +772,7 @@ def attach_mtp(stack, runner, expert_library, head_library, verify, *, device_ro
     ):
         raise ValueError("Expected a k=1 draft with a shared vocabulary and separate logits processors")
     with ExitStack() as both:
-        live = _attach_model(both, target, expert_library, head_library, verify, 40, device_routes)
-        proposal = _attach_model(both, draft, expert_library, head_library, verify, 1, device_routes)
+        live = _attach_model(both, target, expert_library, head_library, verify, 40, device_routes, fixed_prompt)
+        proposal = _attach_model(both, draft, expert_library, head_library, verify, 1, device_routes, fixed_prompt)
         stack.enter_context(both.pop_all())
         return _Speculative(live, proposal)

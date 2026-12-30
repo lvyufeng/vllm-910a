@@ -8,7 +8,8 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 
 
-_INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes"}
+_FIXED_INT8 = {"ri_int8_prompt_routes": False, "ri_int8_mtp_prompt_routes": True}
+_INT8 = {"ri_int8", "ri_int8_mtp", "ri_int8_routes", "ri_int8_mtp_routes", *_FIXED_INT8}
 _ORDERED_PAIRS = {"ordered_pair_int8", "native_pair_int8"}
 _INT8_PAIRS = {"pair_int8", *_ORDERED_PAIRS}
 _NATIVE_ERRORS = {"gdn_max_abs_raw", "gdn_max_abs_prefix", "hc_pair_max_abs"}
@@ -101,6 +102,11 @@ def add_options(parser):
         action="store_true",
         help="With --ri-int8, validate device-resident int32 expert IDs and weights before each launch",
     )
+    group.add_argument(
+        "--ri-int8-prompt",
+        action="store_true",
+        help="Use one TP8 INT8 expert grid for 3..16 prompt rows; requires verified device routes",
+    )
     group.add_argument("--ri-experts", metavar="DSO", help="Replay FP16 expert kernels on one- and two-row batches")
     group.add_argument(
         "--ri-projection", action="store_true", help="Record attention output GEMM with a private HCCL sum"
@@ -134,6 +140,8 @@ def configuration(args):
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
     if args.ri_device_routes and args.ri_int8 is None:
         raise ValueError("--ri-device-routes requires --ri-int8")
+    if args.ri_int8_prompt and (not args.ri_device_routes or not args.check_fast):
+        raise ValueError("--ri-int8-prompt requires --ri-int8, --ri-device-routes and --check-fast")
     if args.ri_join_experts and (not args.ri_device_routes or args.ri_fused_bridge is None or not args.check_fast):
         raise ValueError(
             "--ri-join-experts requires --ri-int8, --ri-device-routes, --ri-fused-bridge and --check-fast"
@@ -340,6 +348,12 @@ def configuration(args):
         ):
             raise ValueError("Use --ri-fused-gdn-tail alone with TP8, --check-fast and unchunked 3..16 row prompts")
         options["ri_fused_gdn_tail"] = _tail_paths(args.ri_fused_gdn_tail)
+    if args.ri_int8_prompt:
+        reader = "ri_int8_mtp_routes" if args.mtp else "ri_int8_routes"
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if set(options) - {reader, "ri_prompt"} or any(len(p) < 3 for p in prompts):
+            raise ValueError("Use fixed INT8 prompts with 3..16 rows and no other hooks except AR --ri-prompt")
+        options["ri_int8_mtp_prompt_routes" if args.mtp else "ri_int8_prompt_routes"] = options.pop(reader)
     return options
 
 
@@ -481,6 +495,77 @@ def _check_int8(stats, previous, verify, rank, *, draft=False, routes=False):
         or not 1 <= branch["route_graphs"] <= 16
     ):
         raise RuntimeError(f"Incomplete {prefix}INT8 route checks on rank {rank}: {stats}")
+
+
+def _fixed_int8_coverage(stats, prior, prompt_rows, mtp):
+    # Shapes count *actual* rows at each layer, not the capacity of a launch.
+    if type(prompt_rows) is not int or not 3 <= prompt_rows <= 16:
+        return False
+    fields = {
+        "calls",
+        "rows",
+        "verify_calls",
+        "first_checks",
+        "graphs",
+        "layers",
+        "fallbacks",
+        "head_calls",
+        "head_checked",
+        "head_graphs",
+        "head_rows",
+        "route_checks",
+        "route_audits",
+        "route_graphs",
+        "route_rows",
+        "prompt_graphs",
+        "prompt_replays",
+        "prompt_tail_checks",
+        "prompt_changes",
+        "last_prompt",
+    }
+    roles = [("", 40), ("draft_", 1)] if mtp else [("", 40)]
+    if stats.keys() != {prefix + key for prefix, _ in roles for key in fields | {"expert_shapes"}}:
+        return False
+    for prefix, layers in roles:
+        branch = {key: stats[prefix + key] for key in fields}
+        if any(
+            type(v) is not int or v < 0 or (k != "last_prompt" and v < prior.get(prefix + k, 0))
+            for k, v in branch.items()
+        ):
+            return False
+        shapes = stats[prefix + "expert_shapes"]
+        prev = prior.get(prefix + "expert_shapes", {})
+        if (
+            not isinstance(shapes, dict)
+            or not prev.keys() <= shapes.keys()
+            or any(
+                k not in {str(n) for n in range(1, 17)}
+                or type(c) is not int
+                or c <= 0
+                or c % layers
+                or c < prev.get(k, 0)
+                for k, c in shapes.items()
+            )
+        ):
+            return False
+        prompts = {k: c for k, c in shapes.items() if int(k) > 2}
+        last_n = prior.get(prefix + "last_prompt")
+        if (
+            {k: c - prev.get(k, 0) for k, c in prompts.items() if c != prev.get(k, 0)} != {str(prompt_rows): layers}
+            or (not mtp and "2" in shapes)
+            or sum(shapes.values()) != branch["calls"]
+            or sum(int(k) * c for k, c in shapes.items()) != branch["rows"]
+            or branch["calls"] - prior.get(prefix + "calls", 0) < 2 * layers
+            or branch["route_graphs"] != 1 + int("1" in shapes) + int("2" in shapes)
+            or branch["prompt_graphs"] != layers
+            or branch["prompt_replays"] != sum(prompts.values())
+            or branch["prompt_tail_checks"] != sum(prompts.values()) - prompts.get("16", 0)
+            or branch["last_prompt"] != prompt_rows
+            or branch["prompt_changes"] - prior.get(prefix + "prompt_changes", 0)
+            != int(last_n is not None and last_n != prompt_rows)
+        ):
+            return False
+    return True
 
 
 def _bridge_coverage(stats, prior, draft, verify):
@@ -855,9 +940,20 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                 prior = previous[rank][name] if previous else {}
                 if tp != 8 or stats != reports[0][name]:
                     raise RuntimeError(f"Inconsistent TP8 INT8 coverage on rank {rank}: {stats}")
+                if name in _FIXED_INT8 and (
+                    verify is not True
+                    or not _fixed_int8_coverage(stats, prior, prompt_rows, _FIXED_INT8[name])
+                    or (set(report) != {name} and (_FIXED_INT8[name] or set(report) != {name, "ri_prompt"}))
+                    or (
+                        "ri_prompt" in report
+                        and report["ri_prompt"].get("shapes")
+                        != {k: c // 40 * 30 for k, c in stats["expert_shapes"].items() if int(k) > 2}
+                    )
+                ):
+                    raise RuntimeError(f"Incomplete fixed INT8 prompt coverage on rank {rank}: {stats}")
                 routes = name.endswith("_routes")
                 _check_int8(stats, prior, verify, rank, routes=routes)
-                if name.removesuffix("_routes") == "ri_int8_mtp":
+                if name.removesuffix("_routes") == "ri_int8_mtp" or _FIXED_INT8.get(name):
                     if "draft_calls" not in stats:
                         raise RuntimeError(f"Missing INT8 draft coverage on rank {rank}")
                     _check_int8(stats, prior, verify, rank, draft=True, routes=routes)
@@ -955,6 +1051,22 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        for name in _FIXED_INT8.keys() & options.keys():
+            from pathlib import Path
+
+            paths = options[name]
+            if (
+                verify is not True
+                or (set(options) != {name} and (_FIXED_INT8[name] or set(options) != {name, "ri_prompt"}))
+                or ("ri_prompt" in options and options["ri_prompt"] is not True)
+                or not isinstance(paths, (tuple, list))
+                or len(paths) != 2
+                or not all(isinstance(p, str) and p.endswith(".so") and Path(p).is_file() for p in paths)
+                or Path(paths[0]).samefile(paths[1])
+            ):
+                raise ValueError(
+                    "Fixed INT8 prompts require verified TP8 execution and two distinct local libraries"
+                )
         if "ri_fused_gdn_tail" in options:
             if verify is not True or len(options) != 1:
                 raise ValueError("The fused GDN tail requires exclusive verified execution")
@@ -1047,9 +1159,12 @@ class FastWorker:
 
                     ops[name] = attach(stack, self.model_runner.get_model(), path, verify)
                 elif name in _INT8:
-                    installer = "attach_mtp" if name.removesuffix("_routes") == "ri_int8_mtp" else "attach"
+                    mtp = name.removesuffix("_routes") == "ri_int8_mtp" or _FIXED_INT8.get(name)
+                    installer = "attach_mtp" if mtp else "attach"
                     install = getattr(importlib.import_module("ri_int8_910a"), installer)
                     kwargs = {"device_routes": True} if name.endswith("_routes") else {}
+                    if name in _FIXED_INT8:
+                        kwargs["fixed_prompt"] = True
                     ops[name] = install(stack, self.model_runner, *path, verify, **kwargs)
                 elif name == "ri_projection":
                     from ri_projection_910a import attach
