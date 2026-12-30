@@ -24,13 +24,15 @@ else:
 
 
 class _Region(native.FusedRegion):
-    def __init__(self, bridge, layer, mixer, x):
+    def __init__(self, bridge, layer, mixer, x, *, static=False):
         super().__init__(
             bridge.parent.hc, bridge.parent.reduce, mixer, x.new_empty(len(x), 2048), oracle=bridge.oracle
         )
         # The HC ABI takes the *reduced* output. Replace only the local shard
         # input with a static copy of the gated attention activation.
-        self.inputs = (x.new_empty(x.shape), *self.inputs[1:])
+        # A larger graph can supply its own static gate buffer, never a
+        # per-call vLLM tensor. No extra copy between the gate and projection.
+        self.inputs = (x if static else x.new_empty(x.shape), *self.inputs[1:])
         self.layer, self.projection, self.mixer = layer, layer.weight, mixer
         self.fixed = self._layout()
         self.parameters = self.params.cpu().tolist()
@@ -55,6 +57,9 @@ class _Region(native.FusedRegion):
             raise RuntimeError("Changed projection, HC operands or padding")
 
     def compare(self, x, residual, injection, output, bias):
+        self.audit(self.expected(x, residual, injection, output, bias))
+
+    def expected(self, x, residual, injection, output, bias):
         self.guard()
         if (
             bias is not None
@@ -66,7 +71,9 @@ class _Region(native.FusedRegion):
         # Keep a compact, zero-offset oracle even when a one-row injection
         # happens to be contiguous at a nonzero storage offset.
         ref = self.reference(residual, output, injection.clone(memory_format=torch.contiguous_format))
-        expected = (x, residual, injection, self.weight.float(), output, *ref)
+        return x, residual, injection, self.weight.float(), output, *ref
+
+    def audit(self, expected):
         actual = (*self.inputs, self.scale, *self.outputs)
         for label, got, want in zip(
             ("gated", "hidden", "injection", "scale", "sum", "residual", "norm"), actual, expected, strict=True
@@ -114,7 +121,7 @@ class AttentionBridge:
             self.close()
         raise RuntimeError(f"Attention bridge {phase}: {exc}") from exc
 
-    def install(self, stack):
+    def install(self, stack, *, external_projections=()):
         if not self.parent.verify or self.parent.attention is not None or self.parent.hc._hook is not self.parent:
             raise ValueError("Expected one active checked fused expert bridge")
         stack.callback(self.close)
@@ -125,7 +132,10 @@ class AttentionBridge:
             # inside the original combine_and_mix before opening our site.
             source = block.attn_hyper_connection
             name = "mix" if i in (0, 1, 40) else "combine_and_mix"
-            for obj, attr, hook in ((source, name, self.begin), (layer, "forward", self.project)):
+            hooks = [(source, name, self.begin)]
+            if i not in external_projections:
+                hooks.append((layer, "forward", self.project))
+            for obj, attr, hook in hooks:
                 if attr in vars(obj):
                     raise ValueError(f"Existing attention override: {attr}")
                 setattr(obj, attr, partial(hook, i, getattr(obj, attr)))
@@ -213,11 +223,16 @@ class AttentionBridge:
         self.ready = index, ctx, hidden, reduced, injection, region
         return reduced, None
 
+    def _guard_consumer(self, index, region):
+        region.guard()
+
     def consume(self, residual, output, injection, weight, eps, count):
         index, ctx, hidden, reduced, inj, region = self.ready
+        pair = None
 
         def check():
-            region.guard()
+            nonlocal pair
+            self._guard_consumer(index, region)
             if (
                 ctx is not self.parent.context()
                 or residual is not hidden
@@ -233,16 +248,25 @@ class AttentionBridge:
                 )
             ):
                 raise RuntimeError("Changed attention/HC handoff")
+            # Allocation or readback can also fail. Include the copies in the
+            # last vote, before releasing any retained GDN page snapshot.
+            pair = tuple(t.clone() for t in region.outputs[1:])
+            if not all(_bitwise_equal(x, y) for x, y in zip(pair, region.outputs[1:], strict=True)):
+                raise RuntimeError("Changed attention/HC result copy")
             return index, region.n
 
         self._check("consumer", check)
         self.ready = None
         self.counts[index, region.n] += 1
         self.handoffs += 1
-        return region.outputs[1].clone(), region.outputs[2].clone()
+        return pair
+
+    def _graph_keys(self):
+        return set(self.graphs)
 
     def stats(self):
         ref = self.oracle.stats()
+        keys = self._graph_keys()
         if (
             self.closed
             or self.pending is not None
@@ -255,7 +279,7 @@ class AttentionBridge:
             or ref["errors"]
             or ref["fallbacks"]
             or ref["verify_mismatches"]
-            or set(self.counts) != set(self.graphs)
+            or set(self.counts) != keys
         ):
             raise RuntimeError("Incomplete attention replay")
         stats = dict(
@@ -265,7 +289,7 @@ class AttentionBridge:
             draft_rows=0,
             gdn_calls=0,
             qsa_calls=0,
-            graphs=len(self.graphs),
+            graphs=len(keys),
             sites=len(self.sites),
             verify_calls=self.checked,
             native_checked=ref["calls"],

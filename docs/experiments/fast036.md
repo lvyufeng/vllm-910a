@@ -62,7 +62,7 @@ fast=(--ri-gdn --fused-hc "$hc" --fused-moe "$moe")
 | [定长注意力图](../../tools/ri_qsa_910a.py) `--ri-qsa` | 单请求短稠密前缀，私有 128 行工作区。仅拷贝有效范围，尾部清零，按查询行设置因果掩码 | 对照动态前缀；显式稀疏选择仍走原路径。与 `--tbe-fa` 互斥 |
 | [投影与归约图](../../tools/ri_projection_910a.py) `--ri-projection` | 目标和可选草稿的注意力输出投影，限 1/2 行，按层持有权重。由上游 TP 的 CPU 组引导独立的 HCCL 通信域，在同一录制流上求和 | 比较原投影及原通信返回的同输入完整向量，数值须相等。未接管其他通信；更长输入仍使用上游路径 |
 | [分页递推与输出归约](../../tools/ri_gdn_tail_910a.py) `--ri-gdn-tail DSO` | 将读页、卷积、递推、门控归一化、输出投影、跨卡求和与写回录入同一张图，仅接管目标 GDN 解码 | 对照同输入即时计算和原 TP 归约，提交前后逐字节核对。与 `--ri-projection` 互斥 |
-| [分页图内的融合递推](#分页图内的融合递推) `--ri-fused-gdn-tail PAGES_DSO GDN_DSO` | 仅 TP8 单请求 AR 或 MTP k=1，在同一分页图中改用逐词元原生递推。只用于诊断，须单独启用并加 `--check-fast` | 先比较即时融合核与普通递推，再逐字节检查两次回放，包括舍入前的每列 FP32 状态。尚无此模式的真机结果 |
+| [分页图内的融合递推](#分页图内的融合递推) `--ri-fused-gdn-tail PAGES_DSO GDN_DSO` | 仅 TP8 单请求 AR 或 MTP k=1，在同一分页图中改用逐词元原生递推。加 `--check-fast` 单独验证，或[接入本层 HC](#分页递推与本层残差合并图) | 先比较即时融合核与普通递推，再逐字节检查两次回放，包括舍入前的每列 FP32 状态。尚无此模式的真机结果 |
 | [专家归约与下一层残差](../../tools/ri_bridge_910a.py) `--ri-bridge` | 接管本层专家的最终 TP 求和、下一处 HC 残差合并和分组归一化。跳过进入 PLE 的边界，与其他 HC 开关互斥 | 对照原通信与原 HC，逐字节核对三个输出。所有分片同意后才原地写回求和结果 |
 | [融合跨层图](../../tools/ri_fused_bridge_910a.py) `--ri-fused-bridge DSO` | 同一边界内改用录制的 HC 原生核。提示和其他 HC 运算仍使用同步融合核，与其他 HC 开关互斥 | 求和逐字节对照上游通信，两个 HC 输出逐字节对照同步融合核。同步核另与原 FP16 路径按原有容差比较 |
 | [注意力投影与本层残差合并图](#注意力投影与本层残差合并图) `--ri-join-attention` | TP4/8 AR 或 TP8 k=1；把输出投影、跨卡求和与紧接着的 HC 合并归一化录入同一张图 | 必须同时启用 `--ri-fused-bridge` 和 `--check-fast`。通过逐次检查才交回计算结果。尚未上机 |
@@ -776,11 +776,30 @@ attention_args=("${mtp[@]}" --interleave-ids 96328 102357 96878 --repeat 2
 ./run.sh tools/probe.py "${attention_args[@]}" --ri-join-attention
 ```
 
-不能并用独立的 `--ri-projection`、接管同一投影的 GDN 尾图、跟踪或 PD。可单独加入 `--ri-gdn` 或 `--ri-pages`，以及 `--ri-qsa`。若要加入真八位专家，须先独立验证[专家与跨层合并图](#专家与跨层合并图候选)，仅在 TP8 下同时加上 `--ri-int8 EXPERT_DSO HEAD_DSO --ri-device-routes --ri-join-experts`，不用固定网格提示。移除 `--ri-join-attention` 并重启即可关闭本项合并，其他选项仍然生效。
+不能并用独立的 `--ri-projection`、`--ri-gdn-tail`、跟踪或 PD。可单独加入 `--ri-gdn` 或 `--ri-pages`，以及 `--ri-qsa`。若要加入真八位专家，须先独立验证[专家与跨层合并图](#专家与跨层合并图候选)，仅在 TP8 下同时加上 `--ri-int8 EXPERT_DSO HEAD_DSO --ri-device-routes --ri-join-experts`，不用固定网格提示。以上组合移除 `--ri-join-attention` 并重启即可关闭本项合并，其他选项仍然生效。与原生分页递推联合录制时按下一节关闭。
 
 查看每卡 `FAST_STATS.ri_join_attention`：目标每步 30 次 GDN、10 次 QSA 投影，草稿每步另加一次 QSA。`calls`、`verify_calls`、`native_checked`、`handoffs` 必须相等，`hc_fp16_max` 是本卡累计误差。目标的调用数与行数按每步 40 个注意力位置和 39 个跨层专家位置核对；草稿单独计数，不由目标推算。**不能将逐次核对耗时用作吞吐。**
 
 可用 `OMP_NUM_THREADS=1 python -m pytest -q tests/cpu/check_ri_attention_bridge_gloo.py` 复核八进程模拟。两个请求分别以 3、4 行预填充，各跑双行和单行解码；每进程核对 164 次注意力交接、160 次合并专家回放。测试在一个分片原地改写归约结果，验证所有分片均在 MLP 前拒绝交接。使用的是 CPU 分片、Gloo 求和与模拟发射，不是实际设备内核或真实模型。
+
+### 分页递推与本层残差合并图
+
+**只做了 CPU 模拟和 Gloo 回环，尚未验证 910A 设备执行，不用于测速。** TP8 单流 AR 或 MTP k=1 同时启用 `--ri-fused-gdn-tail`、`--ri-fused-bridge`、`--ri-join-attention` 和 `--check-fast` 时，[联合图](../../tools/ri_gdn_attention_910a.py)接管目标模型 30 个 GDN 位置的解码后半段。每个位置、每种行数只录一张图：按当前槽号读页、卷积、逐词元融合递推、门控、输出投影、私有 TP 求和、本层 HC 合并归一化、按许可写页。门控和求和缓冲在图内直接共用。上一节的注意力图只另录目标的 10 个 QSA 位置和可选的 1 个草稿位置，专家图仍独立。输入投影、PLE、选路、采样与接受逻辑仍由上游控制。3–16 行完整提示不走该解码图。
+
+先分别通过[分页融合递推](#分页图内的融合递推)和[本层注意力图](#注意力投影与本层残差合并图)的设备检查。以下沿用这两节的 `pages`、`recurrence` 和 `attention_args`。使用已独占分配的八卡和授权本地权重，另起进程逐次核对，不添加其他 GDN 实现。第一条为普通分页递推接独立注意力图，第二条改用融合递推与 HC 同图；两条的递推算术也不同，不能据此单独归因录图收益。
+
+```bash
+./run.sh tools/probe.py "${attention_args[@]}" --ri-join-attention --ri-pages "${pages:?}" || exit 1
+./run.sh tools/probe.py "${attention_args[@]}" --ri-join-attention \
+    --ri-fused-gdn-tail "$pages" "${recurrence:?}"
+```
+
+- 原生递推仍逐列对照普通 FP32 规则，独立即时融合 HC 另按原容差核对普通 FP16 结果。先禁写回放，再经全组确认执行写页回放；两次都必须与同一份即时对照逐字节一致。原始 TP 投影只执行一次用于核对，上游随后拿到的是已验证的图结果。
+- GDN 自定义算子返回前已按原边界写入页。与单独使用注意力图不同，联合模式把**本层本步所选卷积窗口和状态列**的原值保留到本层 HC 消费投票结束。若检测到核心输出、求和、HC 或所选页发生变化，所有可响应的分片停止并恢复这些页。关闭未消费的图也恢复所选页。不撤销之前层的写入、外部保存或已交给 MLP 的结果；不保证设备失联时恢复。仍禁止与 PD、跟踪或固定提示网格同用。
+- `FAST_STATS` 中 `ri_fused_gdn_tail.hc_checks` 是两次回放的累计核对数，应为 `hc_handoffs` 的两倍；后者必须与 `ri_join_attention.gdn_calls` 相同。`ri_join_attention.graphs` **已经包含**分页图，不能与 `ri_fused_gdn_tail.graphs` 相加。两种行数均在目标和草稿出现时分别为 82 和 60。可在前述检查通过后加 `--ri-qsa`，或按上一节加入已单独验证的真八位专家组合。
+- 移除 `--ri-fused-gdn-tail` 和后面两个库参数并重新启动，即退回上一节。若只想保留原生分页递推，移除其余加速选项，保留 `--check-fast`；全部移除并重启才回到默认执行。
+
+运行 `OMP_NUM_THREADS=1 python -m pytest -q tests/cpu/check_ri_gdn_attention_gloo.py` 可复核八进程模拟。进程使用不同的物理槽号、相同的恢复列，检查单分片错列、预热或录制失败、写入回放结果损坏、核心输出和投影交接故障。模拟的整池字节对照使用独立的即时融合运算与普通写页逻辑，不要求两种 FP32 归约次序逐位相同。
 
 ### 真八位专家的设备路由检查
 

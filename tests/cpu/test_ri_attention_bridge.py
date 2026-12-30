@@ -238,6 +238,9 @@ class Lab:
         self.parent.record = partial(record_joined, self.rig) if self.join else self.record
         self.check.record = self.record
 
+    def gated(self, index, mixed):
+        return mixed[:, : 4096 // self.tp.world_size].contiguous()
+
     def step(self, n, seed, *, draft=False):
         model = self.predictor if draft else self.blocks
         rng = torch.Generator().manual_seed(seed)
@@ -250,11 +253,11 @@ class Lab:
                 prev = inj = None
             hidden, x, injection = source.mix(hidden) if prev is None else source.combine_and_mix(hidden, prev, inj)
             layer = self.check.sites[i][1]
-            gated = x[:, : 4096 // self.tp.world_size].contiguous()
+            gated = self.gated(i, x)
             output, bias = layer.forward(gated)
             assert bias is None and torch.equal(output, layer.saved[0])
             if n <= 2:
-                region = self.check.graphs[i, n][0]
+                region = self.check.ready[-1]
                 assert output.data_ptr() not in (layer.saved[0].data_ptr(), region.outputs[0].data_ptr())
                 if self.fault == "mutate":
                     output.add_(1)

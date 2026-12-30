@@ -52,9 +52,12 @@ class _TailRegion(pages._PagedRegion):
     def compute(self):
         self._transition()
         self.core.copy_(self.gdn._gated_norm(self.norm, self.out, self.z))
+        self._project()
+        self.commit(self)
+
+    def _project(self):
         shard = F.linear(self.core.view(self.n, -1), self.weight)
         self.result.copy_(self.reduce(shard))
-        self.commit(self)
 
     def _run(self, replay):
         for t in (
@@ -90,7 +93,7 @@ class _TailRegion(pages._PagedRegion):
                 errors.append(f"page {i}")
         return errors
 
-    def checked(self, replay, layer, original, agree, slots, offset, x, b, a, z, *, record):
+    def checked(self, replay, layer, original, agree, slots, offset, x, b, a, z, *, record, retain=None):
         conv, ssm = self.pools
         prior = (conv[slots[0]], *(ssm[i] for i in slots))
         saved = tuple(t.clone() for t in prior)
@@ -128,6 +131,10 @@ class _TailRegion(pages._PagedRegion):
                 failures = agree(errors)
                 if failures or errors:
                     raise RuntimeError(f"GDN tail mismatch publish={publish}: {failures or errors}")
+            if retain is not None:
+                # A downstream consumer can extend rollback through the actual
+                # projection handoff, without taking a second page snapshot.
+                retain(prior, saved, committed)
             return replay
         except BaseException:
             for dst, src in zip(prior, saved, strict=True):
@@ -181,6 +188,9 @@ class GdnTail(pages.PagedGdn):
     def _record(self, region):
         return self.stack.enter_context(self.record(region))
 
+    def _copy_core(self, core, region):
+        core.copy_(region.core)
+
     def __call__(self, layer, original, slots, offset, x, b, a, z, core):
         if self.pending is not None:
             raise RuntimeError("Unconsumed GDN projection")
@@ -194,7 +204,7 @@ class GdnTail(pages.PagedGdn):
                 self.checked += 1
             else:
                 replay()
-            core.copy_(region.core)
+            self._copy_core(core, region)
             self.pending = layer, core, region
             if first:
                 self.graphs[id(layer), region.n] = region, replay

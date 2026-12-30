@@ -42,7 +42,7 @@ def add_options(parser):
         "--ri-fused-gdn-tail",
         nargs=2,
         metavar=("PAGES_DSO", "GDN_DSO"),
-        help="TP8 only: record native GDN recurrence inside the paged output graph; requires --check-fast",
+        help="TP8: checked native paged GDN alone or through HC with --ri-join-attention",
     )
     group.add_argument(
         "--ri-prompt", action="store_true", help="Run fresh GDN prompts in a 16-row recurrence graph"
@@ -384,12 +384,14 @@ def configuration(args):
     if args.ri_fused_gdn_tail is not None:
         prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
         if (
-            options
+            (options and not args.ri_join_attention)
             or args.tp_size != 8
             or not args.check_fast
             or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
         ):
-            raise ValueError("Use --ri-fused-gdn-tail alone with TP8, --check-fast and unchunked 3..16 row prompts")
+            raise ValueError(
+                "Use --ri-fused-gdn-tail alone or with --ri-join-attention, TP8, --check-fast and unchunked 3..16 row prompts"
+            )
         options["ri_fused_gdn_tail"] = _tail_paths(args.ri_fused_gdn_tail)
     if args.ri_int8_prompt:
         reader = "ri_int8_mtp_routes" if args.mtp else "ri_int8_routes"
@@ -424,6 +426,9 @@ def _attention_options(options, verify, draft):
     if verify is not True or source not in ("ri_fused_bridge", "ri_joined_bridge") or source not in options:
         raise ValueError("Expected one verified native bridge for attention replay")
     expected = {source, "ri_join_attention"}
+    chain = "ri_fused_gdn_tail" in options
+    if chain:
+        expected.add("ri_fused_gdn_tail")
     if source == "ri_joined_bridge":
         expected.add("ri_int8_mtp_routes" if draft else "ri_int8_routes")
     bridge = options[source]
@@ -434,10 +439,11 @@ def _attention_options(options, verify, draft):
         or not isinstance(bridge[1], str)
         or not bridge[1].endswith(".so")
         or not Path(bridge[1]).is_file()
-        or options.keys() - expected - {"ri_gdn", "ri_pages", "ri_qsa"}
+        or options.keys() - expected - ({"ri_qsa"} if chain else {"ri_gdn", "ri_pages", "ri_qsa"})
         or not expected <= options.keys()
     ):
         raise ValueError("Conflicting attention/HC replay options or mismatched mode")
+    libs = ()
     if source == "ri_joined_bridge":
         libs = options["ri_int8_mtp_routes" if draft else "ri_int8_routes"]
         if (
@@ -453,6 +459,10 @@ def _attention_options(options, verify, draft):
             or Path(libs[0]).samefile(libs[1])
         ):
             raise ValueError("Expected three distinct local attention/HC and INT8 libraries")
+    if chain:
+        pages, gdn = _tail_paths(options["ri_fused_gdn_tail"])
+        if any(Path(p).samefile(other) for p in (pages, gdn) for other in (bridge[1], *libs)):
+            raise ValueError("Paged GDN, HC and INT8 libraries must be distinct")
 
 
 def _tail_paths(paths):
@@ -902,7 +912,7 @@ def _native_pair_coverage(stats, prior, reader, report, prompt_rows):
     )
 
 
-def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
+def _fused_tail_coverage(stats, baseline, prior, prompt_rows, *, attention=None):
     # Absolute errors are rank-local measurements. Every count is replicated.
     errors = {"max_abs_raw", "max_abs_prefix"}
     fields = {
@@ -922,6 +932,8 @@ def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
         "replays",
         "raw_checks",
     }
+    if attention is not None:
+        fields.update(("hc_checks", "hc_handoffs"))
     if set(stats) != fields | errors or any(
         type(stats[k]) is not int or stats[k] < 0 or stats[k] != baseline.get(k) for k in fields
     ):
@@ -932,6 +944,13 @@ def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
     ):
         return False
     calls, rows = stats["calls"], stats["rows"]
+    if attention is not None and not (
+        stats["hc_checks"] == 2 * calls
+        and stats["hc_handoffs"] == calls == attention["gdn_calls"]
+        and rows * 40 == (attention["rows"] - attention["draft_rows"]) * 30
+        and stats["second_column"] % 30 == 0
+    ):
+        return False
     added = calls - prior.get("calls", 0)
     shapes = int(rows < 2 * calls) + int(rows > calls)
     return (
@@ -1174,9 +1193,13 @@ def _validate_paths(reports, tp, options, verify, previous, prompt_rows, output_
             if name == "ri_fused_gdn_tail" and (
                 verify is not True
                 or tp != 8
-                or len(options) != 1
+                or (len(options) != 1 and "ri_join_attention" not in report)
                 or not _fused_tail_coverage(
-                    stats, reports[0][name], previous[rank][name] if previous else {}, prompt_rows
+                    stats,
+                    reports[0][name],
+                    previous[rank][name] if previous else {},
+                    prompt_rows,
+                    attention=report.get("ri_join_attention"),
                 )
             ):
                 raise RuntimeError(f"Incomplete fused GDN tail coverage on rank {rank}: {stats}")
@@ -1287,8 +1310,9 @@ class FastWorker:
                 )
             ):
                 raise ValueError("Fixed INT8 prompts require verification and two distinct local libraries")
+        chain = {"ri_fused_gdn_tail", "ri_join_attention"} <= options.keys()
         if "ri_fused_gdn_tail" in options:
-            if verify is not True or len(options) != 1:
+            if verify is not True or (not chain and len(options) != 1):
                 raise ValueError("The fused GDN tail requires exclusive verified execution")
             page_path, gdn_path = _tail_paths(options["ri_fused_gdn_tail"])
         if "ri_joined_bridge" in options:
@@ -1340,7 +1364,11 @@ class FastWorker:
 
                 ops = install(stack, self.model_runner, options["ri_int8_mtp_routes"], handoff_libs)
             dependents = {"ri_joined_bridge", "draft_int8", *_INT8_PAIRS}
-            remaining = (name for name in options if name not in ops)
+            # The combined tail and attention bridge must be attached together
+            # after their owner. No competing projection hook or second group.
+            remaining = (
+                name for name in options if name not in ops and not (chain and name == "ri_fused_gdn_tail")
+            )
             for name in sorted(
                 remaining, key=lambda key: 2 if key == "ri_join_attention" else int(key in dependents)
             ):
@@ -1407,6 +1435,12 @@ class FastWorker:
                     from ri_projection_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
+                elif name == "ri_join_attention" and chain:
+                    from ri_gdn_attention_910a import attach
+
+                    ops[name], ops["ri_fused_gdn_tail"] = attach(
+                        stack, self.model_runner, ops[path], (page_path, gdn_path)
+                    )
                 elif name == "ri_join_attention":
                     from ri_attention_bridge_910a import attach
 

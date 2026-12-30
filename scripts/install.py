@@ -29,6 +29,7 @@ def copy_bundle(stage, runtime, cfg):
         "ri_pages_910a",
         "ri_gdn_tail_910a",
         "ri_fused_tail_910a",
+        "ri_gdn_attention_910a",
         "probe_ri_pages_910a",
         "probe_ri_fused_tail_tp8_910a",
         "ri_segment_910a",
