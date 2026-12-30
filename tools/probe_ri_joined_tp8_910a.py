@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-host TP8 check of W8A8 + all-reduce + HC in one model-RI recording.
 
-Requires eight exclusively allocated 910As. This is not a decoder or a timer.
+Requires eight exclusively allocated 910As. Optional timing covers only this fragment, not decode.
 Only the routed weights can come from a checkpoint. No vLLM workers or model
 code are started; the shared contribution, HC operands and routes are generated.
 """
@@ -21,11 +21,13 @@ import torch.distributed as dist
 from safetensors import SafetensorError, safe_open
 
 if __package__:
+    from . import bench_ri_joined_910a as bench
     from . import check_environment, probe_int8_moe as experts, ri_decode_910a as decode
     from . import probe_ri_pair_tp8_910a as pair_probe
     from .probe_fused_moe_910a import synthetic_shard
     from .probe_ri_int8_910a import _check_joined
 else:
+    import bench_ri_joined_910a as bench
     import check_environment
     import probe_int8_moe as experts
     import probe_ri_pair_tp8_910a as pair_probe
@@ -237,8 +239,12 @@ def _worker(rank, directory, args):
             stack.callback(reduce.close)
             _check_sums(device, rank, reduce, _eager)
             op = experts.Int8Experts(*_shard(args.checkpoint, rank), args.int8_moe, device)
-            result = _check_joined(op, args.hc, rank, reduce, _eager, agree)
-            if votes != 10 or reduce.calls != 9:
+            timed = getattr(args, "time_joined", False)
+            kwargs = {"comparison": bench.Comparison(device, agree)} if timed else {}
+            result = _check_joined(op, args.hc, rank, reduce, _eager, agree, **kwargs)
+            # Split adds one tail warm-up and recording per shape, never a
+            # Python reduction during a timed replay.
+            if votes != 10 + (bench.EXTRA_VOTES if timed else 0) or reduce.calls != (13 if timed else 9):
                 raise RuntimeError("Incomplete TP8 joined graph checks")
             if getattr(args, "check_pair", False):
                 from vllm_ascend.attention import gdn_910a
@@ -269,7 +275,9 @@ def _worker(rank, directory, args):
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)
 
 
-def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False):
+def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False, *, timed=False):
+    if check_pair and timed:
+        raise ValueError("Do not time a two-block check")
     if (ordered_pair and not check_pair) or (check_pair and layer is not None) or (fused and not ordered_pair):
         raise ValueError("Pair checks require synthetic shards")
     expected = pair_probe.ORDERED_EXPECTED if ordered_pair else pair_probe.EXPECTED
@@ -278,10 +286,12 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
     if fused:
         label, expected = "synthetic_fused_gdn_pair_per_rank", pair_probe.GDN_EXPECTED
         maxima = dict.fromkeys(pair_probe.GDN_ERRORS, 0.0)
-    results = []
+    results, timings = [], []
     for rank in range(TP):
         report = json.loads((directory / f"rank-{rank}.json").read_bytes())
         error = report.pop("max_abs")
+        if timed:
+            timings.append(report.pop("timings", None))
         if check_pair:
             pair = report.pop("pair", None)
             if not pair_probe.complete(pair, ordered_pair, fused):
@@ -306,6 +316,7 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
         checks_per_rank=10,
         rows_per_rank=15,
         hc_max_abs=max(results),
+        **({"fragment_timing": bench.summarize(timings)} if timed else {}),
         **({label: expected} if check_pair else {}),
         **maxima,
     )
@@ -315,7 +326,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--synthetic", action="store_true", help="Generate independent TP8 expert shards")
-    parser.add_argument("--check-pair", action="store_true", help="Also check two synthetic GDN/W8A8 blocks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-pair", action="store_true", help="Also check two synthetic GDN/W8A8 blocks")
+    mode.add_argument("--time-joined", action="store_true", help="Time checked split vs joined fixed-input replays")
     parser.add_argument(
         "--ordered-pair", action="store_true", help="With --check-pair, recompute projections and shared experts"
     )
@@ -358,7 +371,14 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="joined-tp8-") as tmp:
         directory = Path(tmp)
         torch.multiprocessing.spawn(_worker, args=(directory, args), nprocs=TP, join=True)
-        summary = _collect(directory, args.layer, args.check_pair, args.ordered_pair, args.pair_gdn is not None)
+        summary = _collect(
+            directory,
+            args.layer,
+            args.check_pair,
+            args.ordered_pair,
+            args.pair_gdn is not None,
+            timed=args.time_joined,
+        )
     print("RI_JOINED_TP8_OK", json.dumps(summary, allow_nan=False), flush=True)
 
 

@@ -313,6 +313,7 @@ def test_private_sum_abi_stream_error_and_cleanup(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "fault,ordered",
     [(f, None) for f in (None, "domain", "sum", "expert", "votes", "destroy")]
+    + [(f, "timed") for f in (None, "timing-sums", "timing-votes", "destroy")]
     + [(f, mode) for mode in (False, True, "fused") for f in (None, "pair-sums", "pair-votes")],
 )
 def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, fault, ordered):
@@ -349,10 +350,17 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
             raise RuntimeError("sum")
         reduce.calls = 5
 
-    def joined(op, hc_path, rank, reduce, eager, agree):
+    def joined(op, hc_path, rank, reduce, eager, agree, *, comparison=None):
         assert op[:3] == (args.checkpoint, 5, "moe") and rank == 5
+        assert (comparison is not None) == args.time_joined
         if fault == "expert":
             raise RuntimeError("expert")
+        if comparison is not None:
+            assert comparison.agree is agree
+            for _ in range(218 - int(fault == "timing-votes")):
+                assert not agree([])
+            reduce.calls += 8 - int(fault == "timing-sums")
+            return dict(graphs=2, checks=10, rows=15, max_abs=0, timings=[[1, 1, 0, "split", 3200000]])
         for _ in range(9 if fault == "votes" else 10):
             assert not agree([])
         reduce.calls += 4
@@ -362,7 +370,10 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     monkeypatch.setattr(probe, "_check_sums", sums)
     monkeypatch.setattr(probe, "_check_joined", joined)
     args = NS(home=tmp_path, checkpoint="checkpoint", layer=3, int8_moe="moe", hc="hc")
-    if ordered is not None:
+    args.time_joined = ordered == "timed"
+    if args.time_joined:
+        monkeypatch.setattr(probe.bench, "Comparison", lambda device, agree: NS(agree=agree))
+    elif ordered is not None:
         fused = ordered == "fused"
         args.pair_gdn = "fused.so" if fused else None
         args.check_pair, args.ordered_pair, args.layer, args.checkpoint = True, bool(ordered), None, None
@@ -383,7 +394,13 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
             return probe.pair_probe.ORDERED_EXPECTED if ordered else probe.pair_probe.EXPECTED
 
         monkeypatch.setattr(probe.pair_probe, "verify", pair)
-    pattern = {"votes": "Incomplete", "pair-votes": "Unexpected pair", "pair-sums": "Unexpected pair"}
+    pattern = {
+        "votes": "Incomplete",
+        "pair-votes": "Unexpected pair",
+        "pair-sums": "Unexpected pair",
+        "timing-sums": "Incomplete",
+        "timing-votes": "Incomplete",
+    }
     with pytest.raises(RuntimeError, match=pattern.get(fault, fault)) if fault else nullcontext():
         probe._worker(5, tmp_path, args)
     assert trace[:4] == [5, "check", "hccl", "warm"]
@@ -395,7 +412,9 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     else:
         result = json.loads(output.read_bytes())
         assert result["rank"] == 5
-        if ordered is not None:
+        if args.time_joined:
+            assert result["timings"] == [[1, 1, 0, "split", 3200000]]
+        elif ordered is not None:
             assert result["pair"]["frozen"] == (0 if ordered else 112)
 
 

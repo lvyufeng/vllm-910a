@@ -80,7 +80,7 @@ def check_joined(op, hc_library):
     return _check_joined(op, hc_library, None, lambda t: t * 2, lambda v, *_: v.mul_(2), lambda errors: errors)
 
 
-def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
+def _check_joined(op, hc_library, rank, reduce, eager_sum, agree, *, comparison=None):
     """Use the same controls for the single-shard probe and the separate TP8 probe."""
     if __package__:
         from . import probe_fused_hc_910a as hc_probe, ri_decode_910a as decode, ri_joined_bridge_910a as joined
@@ -89,7 +89,7 @@ def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
         import ri_decode_910a as decode
         import ri_joined_bridge_910a as joined
 
-    if op.width != 64:
+    if op.width != 64 or (comparison is not None and rank is None):
         raise ValueError("Use a TP8 expert shard for the joined bridge probe")
     fused, hc = hc_probe._modules()
     _, oracle = joined.native.runtimes(fused, hc_library, True)
@@ -125,11 +125,15 @@ def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
             else:
                 region, receiver, replay = regions[n]
             region.stage(receiver, shared, hidden, injection)
+            if comparison is not None:
+                comparison.before(region)
             if first:
                 replay = stack.enter_context(decode._record(region))
                 regions[n] = region, receiver, replay
 
             def vote(errors):
+                if comparison is not None:
+                    comparison.validate_inputs(region, errors)
                 if dense.storage_offset() or not _bitwise_equal(region.inputs[2], dense):
                     errors.append("injection")
                 if rank is not None:
@@ -151,6 +155,8 @@ def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
             samples[n].append(
                 tuple(t.detach().to("cpu", copy=True) for t in (graph.out, region.local, *region.outputs))
             )
+            if comparison is not None:
+                comparison.check(stack, region, receiver, replay, samples[n][-1])
             return graph.out.clone()
 
         reader.join = run
@@ -176,7 +182,10 @@ def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
             or stats["fallbacks"]
         ):
             raise RuntimeError("Incomplete joined native checks")
-        return dict(graphs=2, checks=reader.checked, rows=reader.rows, max_abs=stats["max_abs_error"])
+        result = dict(graphs=2, checks=reader.checked, rows=reader.rows, max_abs=stats["max_abs_error"])
+        if comparison is not None:
+            result["timings"] = comparison.measure()
+        return result
 
 
 @torch.inference_mode()
