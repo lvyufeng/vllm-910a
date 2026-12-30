@@ -137,6 +137,11 @@ def add_options(parser):
         action="store_true",
         help="Check W8A8 experts and local merge inside the fused bridge (requires device routes and --check-fast)",
     )
+    group.add_argument(
+        "--ri-join-attention",
+        action="store_true",
+        help="Join each attention output projection and TP sum to the following native HC (--ri-fused-bridge and --check-fast)",
+    )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
@@ -169,6 +174,8 @@ def configuration(args):
         raise ValueError(
             "--ri-join-experts requires --ri-int8, --ri-device-routes, --ri-fused-bridge and --check-fast"
         )
+    if args.ri_join_attention and (args.ri_fused_bridge is None or not args.check_fast):
+        raise ValueError("--ri-join-attention requires --ri-fused-bridge and --check-fast")
     if args.stream_hc is not None:
         if "hc" in options or args.tp_size not in (4, 8):
             raise ValueError("--stream-hc requires TP4/8 without --fused-hc")
@@ -402,9 +409,50 @@ def configuration(args):
                 "Use --check-mtp-handoff only with verified TP8 k=1 INT8 device routes, 3..16 inputs and 2..16 outputs"
             )
         options["mtp_handoff"] = _native_paths(args.check_mtp_handoff, options["ri_int8_mtp_routes"])
+    if args.ri_join_attention:
+        options["ri_join_attention"] = "ri_joined_bridge" if args.ri_join_experts else "ri_fused_bridge"
+        _attention_options(options, args.check_fast, args.mtp)
     if tp4 and set(options) != {_TP4_INT8}:
         raise ValueError("TP4 W8A8 is an exclusive AR check")
     return options
+
+
+def _attention_options(options, verify, draft):
+    from pathlib import Path
+
+    source = options["ri_join_attention"]
+    if verify is not True or source not in ("ri_fused_bridge", "ri_joined_bridge") or source not in options:
+        raise ValueError("Expected one verified native bridge for attention replay")
+    expected = {source, "ri_join_attention"}
+    if source == "ri_joined_bridge":
+        expected.add("ri_int8_mtp_routes" if draft else "ri_int8_routes")
+    bridge = options[source]
+    if (
+        not isinstance(bridge, (tuple, list))
+        or len(bridge) != 2
+        or bridge[0] != ("mtp" if draft else "ar")
+        or not isinstance(bridge[1], str)
+        or not bridge[1].endswith(".so")
+        or not Path(bridge[1]).is_file()
+        or options.keys() - expected - {"ri_gdn", "ri_pages", "ri_qsa"}
+        or not expected <= options.keys()
+    ):
+        raise ValueError("Conflicting attention/HC replay options or mismatched mode")
+    if source == "ri_joined_bridge":
+        libs = options["ri_int8_mtp_routes" if draft else "ri_int8_routes"]
+        if (
+            not isinstance(libs, (tuple, list))
+            or len(libs) != 2
+            or any(
+                not isinstance(lib, str)
+                or not lib.endswith(".so")
+                or not Path(lib).is_file()
+                or Path(lib).samefile(bridge[1])
+                for lib in libs
+            )
+            or Path(libs[0]).samefile(libs[1])
+        ):
+            raise ValueError("Expected three distinct local attention/HC and INT8 libraries")
 
 
 def _tail_paths(paths):
@@ -618,17 +666,17 @@ def _fixed_int8_coverage(stats, prior, prompt_rows, mtp):
     return True
 
 
-def _bridge_coverage(stats, prior, draft, verify):
-    # 38 target transitions plus the final mixer. The draft can execute
+def _bridge_coverage(stats, prior, draft, verify, *, target_sites=39):
+    # 39 delayed expert handoffs or 40 attention handoffs. The draft can execute
     # a different number of steps, so count its row shapes independently.
-    sites = 39 + int(draft)
+    sites = target_sites + int(draft)
     fields = ("calls", "rows", "draft_calls", "draft_rows", "graphs", "verify_calls", "sites", "prefills")
     if any(type(stats.get(k)) is not int or stats[k] < 0 for k in fields):
         return False
     if stats["sites"] != sites or stats["prefills"] - prior.get("prefills", 0) != sites:
         return False
     graphs = 0
-    for which, count in (("target", 39), ("draft", int(draft))):
+    for which, count in (("target", target_sites), ("draft", int(draft))):
 
         def branch(report, k):
             d = report.get("draft_" + k, 0)
@@ -645,6 +693,53 @@ def _bridge_coverage(stats, prior, draft, verify):
             return False
         graphs += count * (1 + int(calls < rows < 2 * calls))
     return stats["graphs"] == graphs and stats["verify_calls"] == (stats["calls"] if verify else graphs)
+
+
+def _attention_coverage(stats, baseline, prior, bridge, draft, prompt_rows):
+    if not _bridge_coverage(stats, prior, draft, True, target_sites=40):
+        return False
+    fields = {
+        "calls",
+        "rows",
+        "draft_calls",
+        "draft_rows",
+        "graphs",
+        "verify_calls",
+        "sites",
+        "prefills",
+        "prefill_rows",
+        "handoffs",
+        "native_checked",
+        "gdn_calls",
+        "qsa_calls",
+    }
+    if stats.keys() != fields | {"hc_fp16_max"} or any(
+        type(stats[k]) is not int or stats[k] < prior.get(k, 0) for k in fields
+    ):
+        return False
+    error = stats.get("hc_fp16_max")
+    if (
+        type(error) not in (int, float)
+        or not math.isfinite(error)
+        or error < prior.get("hc_fp16_max", 0)
+        or stats.keys() != baseline.keys()
+        or any(stats[k] != baseline[k] for k in stats.keys() - {"hc_fp16_max"})
+    ):
+        return False
+    for field in ("calls", "rows"):
+        d = "draft_" + field
+        if stats[d] != bridge[d] or (stats[field] - stats[d]) * 39 != (bridge[field] - bridge[d]) * 40:
+            return False
+    target = (stats["calls"] - stats["draft_calls"]) // 40
+    return (
+        type(prompt_rows) is int
+        and 3 <= prompt_rows <= 16
+        and stats["prefill_rows"] - prior.get("prefill_rows", 0) == prompt_rows * stats["sites"]
+        and stats["handoffs"] == stats["native_checked"] == stats["calls"]
+        and stats["gdn_calls"] == 30 * target
+        and stats["qsa_calls"] == 10 * target + stats["draft_calls"]
+        and (draft or stats["rows"] == stats["calls"])
+    )
 
 
 def _fused_coverage(stats, baseline, prior, verify):
@@ -917,6 +1012,22 @@ def _validate_paths(reports, tp, options, verify, previous, prompt_rows, output_
                 raise RuntimeError(f"No successful {name} progress on rank {rank}: {stats}")
             if calls != reports[0][name]["calls"]:
                 raise RuntimeError(f"Inconsistent {name} call counts across TP ranks")
+            if name == "ri_join_attention":
+                source = options[name]
+                if (
+                    verify is not True
+                    or source not in ("ri_fused_bridge", "ri_joined_bridge")
+                    or source not in report
+                    or not _attention_coverage(
+                        stats,
+                        reports[0][name],
+                        previous[rank][name] if previous else {},
+                        report[source],
+                        options[source][0] == "mtp",
+                        prompt_rows,
+                    )
+                ):
+                    raise RuntimeError(f"Incomplete attention/HC coverage on rank {rank}")
             if verify and name != "ri_gdn" and stats.get("verify_calls") != calls:
                 raise RuntimeError(f"Unchecked {name} calls on rank {rank}: {stats}")
             if name in _BRIDGES:
@@ -1156,6 +1267,8 @@ class FastWorker:
             raise ValueError("Missing or conflicting 910A execution options")
         if _TP4_INT8 in options and len(options) != 1:
             raise ValueError("TP4 W8A8 is an exclusive AR check")
+        if "ri_join_attention" in options:
+            _attention_options(options, verify, self.model_runner.speculator is not None)
         for name in _FIXED_INT8.keys() & options.keys():
             from pathlib import Path
 
@@ -1228,7 +1341,9 @@ class FastWorker:
                 ops = install(stack, self.model_runner, options["ri_int8_mtp_routes"], handoff_libs)
             dependents = {"ri_joined_bridge", "draft_int8", *_INT8_PAIRS}
             remaining = (name for name in options if name not in ops)
-            for name in sorted(remaining, key=lambda key: key in dependents):
+            for name in sorted(
+                remaining, key=lambda key: 2 if key == "ri_join_attention" else int(key in dependents)
+            ):
                 path = options[name]
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
@@ -1292,6 +1407,10 @@ class FastWorker:
                     from ri_projection_910a import attach
 
                     ops[name] = attach(stack, self.model_runner, verify)
+                elif name == "ri_join_attention":
+                    from ri_attention_bridge_910a import attach
+
+                    ops[name] = attach(stack, self.model_runner, ops[path])
                 elif name in _BRIDGES:
                     mode, *libs = path if name != "ri_bridge" else (path,)
                     if mode != ("mtp" if self.model_runner.speculator is not None else "ar"):

@@ -136,16 +136,22 @@ class FusedBridge(bridge.Bridge):
     def __init__(self, *args, eager, oracle, **kwargs):
         super().__init__(*args, **kwargs)
         self.eager, self.oracle = eager, oracle
+        self.attention = None
         self.region_type = partial(FusedRegion, oracle=oracle)
 
     def _dispatch(self, op, *args):
         self._pass_through()
+        if self.attention is not None and (self.attention.ready is not None or self.attention.pending is not None):
+            raise RuntimeError("Unexpected HC operation during attention replay")
         result = op(*args)
         if result is None:
             raise RuntimeError("Fused HC bridge does not allow eager fallback")
         return result
 
     def hc_combine_norm(self, *args):
+        if self.attention is not None and self.attention.ready is not None:
+            self._pass_through()
+            return self.attention.consume(*args)
         if self.ready is None:
             return self._dispatch(self.eager.hc_combine_norm, *args)
         return super().hc_combine_norm(*args)
