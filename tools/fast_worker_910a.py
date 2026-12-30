@@ -153,6 +153,11 @@ def add_options(parser):
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
     )
     attention.add_argument("--tbe-fa", metavar="DIR", help="Trusted build of masked TBE attention for this TP size")
+    attention.add_argument(
+        "--ri-tbe-fa",
+        metavar="DIR",
+        help="Check one recorded masked TBE grid against eager TBE and paged QSA (alone with --check-fast)",
+    )
     group.add_argument(
         "--check-fast", action="store_true", help="Compare accelerated and eager execution on the same inputs"
     )
@@ -226,6 +231,7 @@ def configuration(args):
         if "moe" in options:
             raise ValueError("--ri-experts and --fused-moe are alternative expert implementations")
         options["ri_experts"] = args.ri_experts
+    recorded_fa = getattr(args, "ri_tbe_fa", None)
     if not (
         options
         or args.ri_gdn
@@ -233,6 +239,7 @@ def configuration(args):
         or args.ri_projection
         or args.ri_bridge
         or args.tbe_fa is not None
+        or recorded_fa is not None
         or tp4
         or args.ri_int8 is not None
         or args.ri_fused_gdn_tail is not None
@@ -330,6 +337,21 @@ def configuration(args):
         if not args.tbe_fa or not Path(args.tbe_fa).is_dir():
             raise ValueError("--tbe-fa requires a trusted local build directory")
         options["tbe_fa"] = str(Path(args.tbe_fa).resolve())
+    if recorded_fa is not None:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            options
+            or args.check_fast is not True
+            or args.tp_size not in (4, 8)
+            or not recorded_fa
+            or not Path(recorded_fa).is_dir()
+            or args.max_tokens > 16
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError(
+                "Use --ri-tbe-fa DIR alone with --check-fast, TP4/8, 3..16 prompt rows and 2..16 outputs"
+            )
+        options["ri_tbe_fa"] = (str(Path(recorded_fa).resolve()), args.tp_size, args.mtp)
     if args.check_segment:
         if options or not args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Use --check-segment alone with --check-fast and TP4/TP8")
@@ -1067,6 +1089,15 @@ def validate_reports(
         raise RuntimeError("Incomplete acceleration reports from TP workers")
     if any(set(report) != set(options) for report in reports.values()):
         raise RuntimeError("Missing acceleration path in worker reports")
+    if "ri_tbe_fa" in options:
+        if __package__:
+            from .ri_tbe_fa_910a import validate
+        else:
+            from ri_tbe_fa_910a import validate
+        if set(options) != {"ri_tbe_fa"} or verify is not True:
+            raise RuntimeError("Expected exclusive checked TBE replay")
+        validate(reports, previous, options["ri_tbe_fa"], tp, prompt_rows, output_rows, metrics)
+        return reports
     if "ri_warm" in options:
         if __package__:
             from .ri_warm_910a import validate
@@ -1393,6 +1424,8 @@ class FastWorker:
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
             raise ValueError("Missing or conflicting 910A execution options")
+        if "ri_tbe_fa" in options and (len(options) != 1 or verify is not True):
+            raise ValueError("Use recorded TBE alone with --check-fast")
         if _TP4_INT8 in options and len(options) != 1:
             raise ValueError("TP4 W8A8 is an exclusive AR check")
         if "ri_join_attention" in options:
@@ -1558,6 +1591,12 @@ class FastWorker:
                         libs.append(ops[required])
                     module = importlib.import_module(name + "_910a")
                     ops[name] = module.attach(stack, self.model_runner, verify, *libs)
+                elif name == "ri_tbe_fa":
+                    if __package__:
+                        from .ri_tbe_fa_910a import install
+                    else:
+                        from ri_tbe_fa_910a import install
+                    ops[name] = install(stack, self.model_runner, path)
                 elif name in ("ri_qsa", "tbe_fa"):
                     ops[name] = _attach_qsa(stack, self.model_runner.get_model(), verify, options.get("tbe_fa"))
                 elif name == "stream_hc":

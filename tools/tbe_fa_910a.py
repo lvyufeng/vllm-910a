@@ -28,7 +28,8 @@ One ``MaskedFA`` object owns its argument block and a set of fixed-shape
 packed buffers (``q_nz``, ``k_nz``, ``v_nz``, ``o_nz``, ``l``), copied into by
 ``copy_`` so their addresses stay constant while ``T`` varies between 1 and
 16. The mask has the same fixed size for all calls, including the padded rows.
-The external input tensors may change every call. This path is eager-only.
+The external input tensors may change every call. The public caller is eager;
+the opt-in RI adapter uses distinct workspaces and persistent argument blocks.
 """
 
 from __future__ import annotations
@@ -412,6 +413,15 @@ class _Workspace:
         self.l = torch.zeros(1, heads, FA_NQ, dtype=torch.float32, device=device)
         self.mask_nz = torch.ones(1, FA_N // 16, FA_NQ, 16, dtype=torch.float16, device=device)
 
+    def buffers(self):
+        return self.q_nz, self.k_nz, self.v_nz, self.mask_nz, self.o_nz, self.l
+
+    def pack(self, q, k, v, masked, scale):
+        self.q_nz.copy_(pack_q(q, scale))
+        pack_kv_fixed(k, self.heads, self.k_nz)
+        pack_kv_fixed(v, self.heads, self.v_nz)
+        pack_into_mask(masked, self.mask_nz)
+
 
 class MaskedFA:
     """Explicit loader/caller for the locally built masked TBE kernel.
@@ -444,15 +454,24 @@ class MaskedFA:
         rc = self._lib.init()
         if rc != 0:
             raise Fa910aUnavailable(f"qwen4_fa_init failed: {rc}")
-        self._handle = self._lib.register(self._obj_path, self.info.kernel_name)
         self._workspace = _Workspace(self.device, self.heads)
+        self._arg_storage = self._new_args()
+        self._handle = self._lib.register(self._obj_path, self.info.kernel_name)
+
+    def close(self):
+        if self._handle is not None:
+            self._lib.release(self._handle)
+            self._handle = None
+
+    def _new_args(self):
         nbytes = self._lib.args_bytes()
-        if nbytes <= 0:
+        if not 0 < nbytes <= 4096:
             raise Fa910aUnavailable("launcher reported an invalid graph argument block size")
-        self._arg_storage = (ctypes.c_ubyte * nbytes)()
-        rc = self._lib.args_init(self._arg_storage)
+        storage = (ctypes.c_ubyte * nbytes)()
+        rc = self._lib.args_init(storage)
         if rc != 0:
             raise Fa910aUnavailable(f"qwen4_fa_args_init failed: {rc}")
+        return storage
 
     def _validate_directory(self) -> KernelInfo:
         if not self.directory.is_dir():
@@ -484,6 +503,8 @@ class MaskedFA:
         masked: torch.Tensor,
         scale: float,
     ) -> torch.Tensor:
+        if self._handle is None:
+            raise RuntimeError("Closed masked attention kernel")
         schedule = validate_layout(
             q,
             k,
@@ -499,20 +520,14 @@ class MaskedFA:
         if self._host.current_stream_ptr(self.device) != self._stream:
             raise RuntimeError("MaskedFA execution stream changed")
         ws = self._workspace
-        ws.q_nz.copy_(pack_q(q, schedule["scale"]))
-        pack_kv_fixed(k, self.heads, ws.k_nz)
-        pack_kv_fixed(v, self.heads, ws.v_nz)
-        pack_into_mask(masked, ws.mask_nz)
-        ptrs = (
-            int(ws.q_nz.data_ptr()),
-            int(ws.k_nz.data_ptr()),
-            int(ws.v_nz.data_ptr()),
-            int(ws.mask_nz.data_ptr()),
-            int(ws.o_nz.data_ptr()),
-            int(ws.l.data_ptr()),
-        )
+        ws.pack(q, k, v, masked, schedule["scale"])
+        self._launch(ws, self._arg_storage, self._stream)
+        return unpack_output(ws.o_nz, schedule["T"]).clone()
+
+    def _launch(self, ws, storage, stream):
+        ptrs = tuple(t.data_ptr() for t in ws.buffers())
         rc = self._lib.launch_args(
-            self._arg_storage,
+            storage,
             handle=self._handle,
             kernel_name=self.info.kernel_name,
             block_dim=self.info.block_dim,
@@ -522,11 +537,10 @@ class MaskedFA:
             mask_ptr=ptrs[3],
             o_ptr=ptrs[4],
             l_ptr=ptrs[5],
-            stream_ptr=self._stream,
+            stream_ptr=stream,
         )
         if rc != 0:
             raise RuntimeError(f"qwen4_fa_launch_mask_args(heads={self.heads}) failed: {rc}")
-        return unpack_output(ws.o_nz, schedule["T"]).clone()
 
 
 __all__ = [

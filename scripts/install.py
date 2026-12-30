@@ -54,6 +54,7 @@ def copy_bundle(stage, runtime, cfg):
         "ri_qsa_910a",
         "probe_ri_qsa_910a",
         "tbe_fa_910a",
+        "ri_tbe_fa_910a",
         "ri_experts_910a",
         "probe_ri_experts_910a",
         "probe_live_gdn_910a",

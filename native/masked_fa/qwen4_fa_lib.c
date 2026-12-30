@@ -152,7 +152,8 @@ int qwen4_fa_launch_mask_slot(void *handle, const char *kernel_name,
 size_t qwen4_fa_args_bytes(void) { return sizeof(struct qfa_args); }
 
 int qwen4_fa_args_init(void *storage, size_t bytes) {
-    if (!storage || bytes != sizeof(struct qfa_args)) return -1;
+    if (!storage || (uintptr_t)storage % _Alignof(struct qfa_args) ||
+        bytes != sizeof(struct qfa_args)) return -1;
     memset(storage, 0, bytes);
     return 0;
 }
@@ -161,8 +162,15 @@ int qwen4_fa_launch_mask_args(void *storage, size_t bytes, void *handle,
                               const char *kernel_name, uint32_t num_blocks,
                               void *q, void *k, void *v, void *mask, void *o,
                               void *l, void *stream) {
-    (void)kernel_name;
-    if (!storage || bytes != sizeof(struct qfa_args)) return -1;
+    struct qfa_kernel *entry = find_kernel(handle);
+    if (!storage || (uintptr_t)storage % _Alignof(struct qfa_args) ||
+        bytes != sizeof(struct qfa_args) || !entry || !kernel_name ||
+        strcmp(entry->name, kernel_name) || !num_blocks || num_blocks > 32 || !stream) return -1;
+    void *ptrs[] = {q, k, v, mask, o, l};
+    for (size_t i = 0; i < 6; ++i) {
+        if (!ptrs[i] || (uintptr_t)ptrs[i] % 32) return -1;
+        for (size_t j = 0; j < i; ++j) if (ptrs[i] == ptrs[j]) return -1;
+    }
     return launch_args((struct qfa_args *)storage, handle, num_blocks, q, k, v,
                        mask, o, l, stream);
 }

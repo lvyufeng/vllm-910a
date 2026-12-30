@@ -10,20 +10,27 @@ from types import SimpleNamespace
 import torch
 
 if __package__:
+    from . import ri_tbe_fa_910a as recorded
     from .ri_qsa_910a import attach
 else:
+    import ri_tbe_fa_910a as recorded
     from ri_qsa_910a import attach
 
 
 @torch.inference_mode()
-def verify(qsa, heads, device, *, kernel=None, record=None):
+def verify(qsa, heads, device, *, kernel=None, record=None, ri_tbe=False):
     rng = torch.Generator(device="cpu").manual_seed(124)
     kv = heads // 2
     with ExitStack() as stack:
-        op = attach(stack, qsa, True, kernel=kernel)
-        if record is not None:
-            op.record = record
-        for n, length in [(1, 1), (2, 7), (5, 5), (2, 17), (1, 32), (2, 128), (1, 3)]:
+        cases = [(1, 1), (2, 7), (5, 5), (2, 17), (1, 32), (2, 128), (1, 3)]
+        if ri_tbe:
+            op = recorded.attach(stack, qsa, kernel, record=record)
+            cases.extend([(16, 128), (1, 1)])
+        else:
+            op = attach(stack, qsa, True, kernel=kernel)
+            if record is not None:
+                op.record = record
+        for n, length in cases:
             # The attention layer owns just two views into the slab. Any
             # accidental access to the null page or a stale tail reads NaNs.
             pages = torch.randperm(8, generator=rng) + 1
@@ -48,18 +55,31 @@ def verify(qsa, heads, device, *, kernel=None, record=None):
                 first = out[0].cpu().clone()
                 last_page, last_row = divmod(int(slots[-1]), 16)
                 val[last_page, last_row].fill_(20.0)
+                modified = slab.cpu().view(torch.int16).clone()
                 qsa.attend(*args, out, dense_width=2048, fixed_qk=heads == 2)
+                if not torch.equal(slab.cpu().view(torch.int16), modified):
+                    raise AssertionError("Attention replay modified the perturbed page slab")
                 if not torch.equal(first, out[0].cpu()):
                     raise AssertionError("A future verification row influenced the first row")
-        stats = op.stats()
-        if stats["calls"] != 10 or stats["verify_calls"] != 10 or stats["shapes"] != 3 or stats["fallbacks"]:
+        stats = recorded.stats(op) if ri_tbe else op.stats()
+        calls = 12 if ri_tbe else 10
+        if (
+            stats["calls"] != calls
+            or stats["verify_calls"] != calls
+            or stats["shapes"] != 3 + ri_tbe
+            or stats["rows"] != (37 if ri_tbe else 20)
+            or stats["max_context"] != 128
+            or stats["fallbacks"]
+        ):
             raise RuntimeError(f"Incomplete QSA check: {stats}")
         return stats
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tbe-fa", metavar="DIR", help="Trusted build of masked TBE attention; default: torch RI")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--tbe-fa", metavar="DIR", help="Trusted build of masked TBE attention; default: torch RI")
+    group.add_argument("--ri-tbe-fa", metavar="DIR", help="Compare recorded masked TBE to eager TBE and paged QSA")
     parser.add_argument("--heads", type=int, choices=(2, 4), nargs="+", default=[2, 4])
     args = parser.parse_args()
     if os.getenv("TASK_QUEUE_ENABLE") != "0":
@@ -76,12 +96,17 @@ def main():
     device = torch.device("npu", 0)
     for heads in args.heads:
         kernel = None
-        if args.tbe_fa:
-            from tbe_fa_910a import MaskedFA
-
-            kernel = MaskedFA(args.tbe_fa, heads, device)
-        result = verify(qsa_910a, heads, device, kernel=kernel)
-        print("MASKED_QSA_OK", json.dumps(dict(heads=heads, **result), allow_nan=False), flush=True)
+        ri_tbe = args.ri_tbe_fa is not None
+        directory = args.ri_tbe_fa if ri_tbe else args.tbe_fa
+        with ExitStack() as stack:
+            if directory is not None:
+                if not directory:
+                    parser.error("expected a trusted TBE build directory")
+                kernel = recorded.fa.MaskedFA(directory, heads, device)
+                stack.callback(kernel.close)
+            result = verify(qsa_910a, heads, device, kernel=kernel, ri_tbe=ri_tbe)
+        label = "RI_TBE_FA_OK" if ri_tbe else "MASKED_QSA_OK"
+        print(label, json.dumps({"heads": heads, **result}, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

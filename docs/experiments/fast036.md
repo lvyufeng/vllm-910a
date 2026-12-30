@@ -60,6 +60,7 @@ fast=(--ri-gdn --fused-hc "$hc" --fused-moe "$moe")
 | [固定网格专家预填充](#真八位专家的固定网格预填充) `--ri-int8-prompt` | TP8 AR 或 k=1，3–16 行提示复用每层一张专家图；1、2 行仍按原长度录制，可[衔接联合解码图](#固定网格预填充与联合解码) | 必须启用 `--ri-int8`、`--ri-device-routes` 和 `--check-fast`。逐次核对即时 W8A8、未写区和各卡路由；尚未在 910A 验证 |
 | [四卡真八位副本](#四卡真八位副本) `--ri-int8-tp4 EXPERT_DSO HEAD_DSO` | 一个 TP4 自回归引擎，40 层路由专家与本地词表；包含固定网格和设备路由检查 | 仅配合 `--check-fast`。显存和分片校验通过才开始打包。尚未在 910A 验证 |
 | [定长注意力图](../../tools/ri_qsa_910a.py) `--ri-qsa` | 单请求短稠密前缀，私有 128 行工作区。仅拷贝有效范围，尾部清零，按查询行设置因果掩码 | 对照动态前缀；显式稀疏选择仍走原路径。与 `--tbe-fa` 互斥 |
+| [掩码注意力单图核对](#掩码注意力单图核对) `--ri-tbe-fa DIR` | 每分片录一次打包、掩码 TBE 和解包，覆盖目标十处 QSA 和可选的草稿 QSA | 独立使用，必须加 `--check-fast`。逐次比对即时 TBE 和原分页注意力，尚未在 910A 验证 |
 | [投影与归约图](../../tools/ri_projection_910a.py) `--ri-projection` | 目标和可选草稿的注意力输出投影，限 1/2 行，按层持有权重。由上游 TP 的 CPU 组引导独立的 HCCL 通信域，在同一录制流上求和 | 比较原投影及原通信返回的同输入完整向量，数值须相等。未接管其他通信；更长输入仍使用上游路径 |
 | [分页递推与输出归约](../../tools/ri_gdn_tail_910a.py) `--ri-gdn-tail DSO` | 将读页、卷积、递推、门控归一化、输出投影、跨卡求和与写回录入同一张图，仅接管目标 GDN 解码 | 对照同输入即时计算和原 TP 归约，提交前后逐字节核对。与 `--ri-projection` 互斥 |
 | [分页图内的融合递推](#分页图内的融合递推) `--ri-fused-gdn-tail PAGES_DSO GDN_DSO` | 仅 TP8 单请求 AR 或 MTP k=1，在同一分页图中改用逐词元原生递推。加 `--check-fast` 单独验证，或[接入本层 HC](#分页递推与本层残差合并图) | 逐次核对时先比较即时融合核与普通递推，再检查两次回放，包括舍入前的每列 FP32 状态。仅完整联合图可选[预热后单次写页](#预热后单次写页)。尚未上机 |
@@ -1001,3 +1002,32 @@ ASCEND_RT_VISIBLE_DEVICES=0 ./run.sh -m probe_ri_qsa_910a --tbe-fa "$PWD/build/m
 ```
 
 先完成单卡验证，才可在组合命令中用 `--tbe-fa "$PWD/build/masked_fa"` **替换** `--ri-qsa` 做同输入对照。掩码对象的物理宽度为 512，并不提高模型探针 128 词元的上限。
+
+### 掩码注意力单图核对
+
+`--ri-tbe-fa DIR` 是独立的正确性实验，不与即时 `--tbe-fa`、纯 torch `--ri-qsa`、联合图、计时、跟踪或 PD 叠加。**尚无 0.36 设备结果**。按上节从可信本地源码构建启动库和对象，在已分配的单卡上先跑即时版，再跑录制版。TP8 用 `--heads 2`，TP4 用 `--heads 4`；两份对象都有时可一起检查：
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1
+fa="$PWD/build/masked_fa"
+ASCEND_RT_VISIBLE_DEVICES=0 ./run.sh -m probe_ri_qsa_910a --tbe-fa "$fa" --heads 2 4 || exit
+ASCEND_RT_VISIBLE_DEVICES=0 ./run.sh -m probe_ri_qsa_910a --ri-tbe-fa "$fa" --heads 2 4 || exit
+```
+
+每个头数应各有一条 `RI_TBE_FA_OK`，`graphs=1`、`shapes=4`、`replays=12`、`rows=37`、`max_context=128`。`shapes` 是暂存形状数，不是录图数。单卡探针故意用小页跨页、重排页号；把末行 V 改为常数后，双行验证的首行必须不变。还会从 16 个有效查询行缩回 1 行，检查空页、未用尾部和相邻层没有被写入。
+
+单卡通过后，在同一硬件和同一检查点上分别运行基线和下述检查。示例为 TP8 自回归；两次都加 `--mtp` 则核对单步投机。TP4 只支持自回归，须同时改为四张已分配的可见卡和 `--tp-size 4`。要求单请求、每个提示 3–16 行且不分块、生成 2–16 个词元。
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+args=(--model "${model:?}" --real --tp-size 8 --kv-cache-mib 256 --max-num-batched-tokens 16
+      --prompt-ids 1 2 3 --interleave-ids 4 5 6 7 8 --repeat 2 --max-tokens 8)
+./run.sh -m probe "${args[@]}" || exit
+./run.sh -m probe "${args[@]}" --ri-tbe-fa "$fa" --check-fast || exit
+```
+
+检查 `DECODE_OK` 与基线逐词元一致，投机时另对照 `MTP_STATS`。每个分片的 `FAST_STATS` 必须满足 `graphs=1`、`fallbacks=0`、`calls=verify_calls=replays=lse_checks`。每个完整目标步计 10 次，草稿按实际执行另计。`steps` 每项依次为是否草稿、有效查询行数、最大可见前缀、是否按固定顺序归约 QK。驱动从相邻目标步的前缀变化复核被拒绝的行，只把产生可见输出的步骤计入接受数，允许末步裁剪和工作进程超前执行。最后确认所有分片均已 `FAST_RELEASED`。
+
+[录制器](../../tools/ri_tbe_fa_910a.py) 在上游写入 KV 之后、输出门之前取有效前缀，不持有页表或缓存地址。录制区只有固定 16×512 的打包、原生启动和解包；即时、预热和录制各持有独立参数块。每次先清空未用区域、屏蔽未来行并用 NaN 填充回放目的区。打包结果、有效输出及归一化对数须与即时核逐字节相同；有效输出另与原分页计算按绝对、相对容差各 `2e-3` 比较，归一化对数另对照主机 FP32，绝对差须小于 `5e-3`。全屏蔽的物理填充行不会交给模型。分片在交出结果前和回读后分别表决，不允许静默回退。去掉 `--ri-tbe-fa` 和 `--check-fast` 即恢复基线。
+
+[主机测试](../../tests/cpu/test_ri_tbe_fa.py) 用替身运行时编译本仓 C 启动器，按保存的六个地址模拟计算；[四、八进程回环](../../tests/cpu/check_ri_tbe_fa_gloo.py) 用本机 Gloo 验证单分片错流或数值错误时的共同拒绝。两者都不执行真实设备核。该模式包含逐次即时对照、主机拷贝和表决，**不能据此衡量加速比**。
