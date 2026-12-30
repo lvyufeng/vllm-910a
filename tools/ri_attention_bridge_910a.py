@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """One checked RI for attention output projection, TP sum and the next HC pair.
 
-Only the two attention mixers around the existing GDN/QSA call and its plain
-output projection are involved. The expert bridge still owns the sole HC hook
-and its own recordings. No layer output or cache address is recorded.
+By default only the two attention mixers and plain output projection are
+involved. Optional GDN and dense QSA adapters extend the local computation.
+The expert bridge still owns the sole HC hook and its own recordings.
 """
 
 import math
@@ -39,6 +39,10 @@ class _Region(native.FusedRegion):
 
     def local_shard(self):
         return F.linear(self.inputs[0], self.projection)
+
+    def poison(self):
+        for t in (*self.outputs, self.scale):
+            t.fill_(float("nan"))
 
     def _layout(self):
         return tuple(map(_signature, (self.layer.weight, *self.inputs, *self.buffers())))
@@ -94,6 +98,7 @@ class AttentionBridge:
         self.graphs = {}
         self.pending = self.ready = None
         self.checked = self.handoffs = 0
+        self.qsa = None
         self.warm = None
         self.reused = 0
         self.closed = False
@@ -179,17 +184,23 @@ class AttentionBridge:
                 raise RuntimeError("Wrong attention source, layout or context")
             if self.warm is not None:
                 self.warm.attend(index, n)
+            joined_qsa = self.qsa is not None and index in self.qsa.owners
+            span = self.qsa.check_gate(index, x) if joined_qsa else None
             if n <= 2:
                 region, replay = self.graphs.get((index, n), (None, None))
                 if reuse and (region is None or replay is None):
                     raise RuntimeError("Unqualified attention shape")
                 if region is None:
-                    region = _Region(self, layer, mixer, x)
+                    if joined_qsa:
+                        region = self.qsa.region(index, layer, mixer, x)
+                    else:
+                        region = _Region(self, layer, mixer, x)
                 region.guard()
                 region.stage(mixer, x, hidden, injection)
                 if reuse:
                     self.warm.prepare(region.outputs)
-            return index, n, replay is not None
+            tag = index, n, replay is not None
+            return (*tag, span) if joined_qsa else tag
 
         self._check("staging", stage)
         _, ctx, hidden, injection = self.pending
@@ -224,8 +235,7 @@ class AttentionBridge:
 
         def prepare():
             region.guard()
-            for t in (*region.outputs, region.scale):
-                t.fill_(float("nan"))
+            region.poison()
             return index, n
 
         def run():
@@ -242,6 +252,8 @@ class AttentionBridge:
 
     def _guard_consumer(self, index, region):
         region.guard()
+        if self.qsa is not None and index in self.qsa.owners:
+            self.qsa.check_consumer(index, region)
 
     def consume(self, residual, output, injection, weight, eps, count):
         index, ctx, hidden, reduced, inj, region = self.ready
@@ -273,6 +285,8 @@ class AttentionBridge:
             return index, region.n
 
         self._check("consumer", check)
+        if self.qsa is not None and index in self.qsa.owners:
+            self.qsa.finish()
         self.ready = None
         self.counts[index, region.n] += 1
         self.handoffs += 1
@@ -332,6 +346,8 @@ class AttentionBridge:
     def close(self):
         self.closed = True
         self.pending = self.ready = None
+        if self.qsa is not None:
+            self.qsa.close()
         if self.parent.attention is self:
             self.parent.attention = None
         self.stack.close()

@@ -189,6 +189,9 @@ class _Tail(fused.FusedGdnTail):
         def stage():
             warm = self.join.warm
             tag = region.stage_hc()
+            if self.join.qsa is not None:
+                self.join.qsa.gdn_step(region.index, region.n, offset)
+                return tag, offset
             if warm is None:
                 return tag
             warm.page(region.index, region.n, len(slots), offset)

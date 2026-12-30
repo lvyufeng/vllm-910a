@@ -152,6 +152,11 @@ def add_options(parser):
     attention.add_argument(
         "--ri-qsa", action="store_true", help="Use a fixed-width masked QSA graph for short dense prefixes"
     )
+    attention.add_argument(
+        "--ri-join-qsa",
+        action="store_true",
+        help="Include dense QSA and its output gate in --ri-join-attention (requires --check-fast)",
+    )
     attention.add_argument("--tbe-fa", metavar="DIR", help="Trusted build of masked TBE attention for this TP size")
     attention.add_argument(
         "--ri-tbe-fa",
@@ -175,6 +180,12 @@ def configuration(args):
 
     options = {k: getattr(args, f"fused_{k}") for k in _LIBRARIES if getattr(args, f"fused_{k}") is not None}
     timing = args.time_ri_joined
+    if getattr(args, "ri_join_qsa", False) and (
+        not args.ri_join_attention or args.check_fast is not True or timing or not 2 <= args.max_tokens <= 16
+    ):
+        raise ValueError(
+            "Use --ri-join-qsa with --ri-join-attention, --check-fast and 2..16 outputs, without timing"
+        )
     if timing and (
         args.check_fast
         or not args.ri_join_attention
@@ -316,6 +327,8 @@ def configuration(args):
         options[key] = (str(expert.resolve()), str(head.resolve()))
     if args.ri_qsa:
         options["ri_qsa"] = True
+    if getattr(args, "ri_join_qsa", False):
+        options["ri_join_qsa"] = True
     if args.ri_projection:
         options["ri_projection"] = "mtp" if args.mtp else "ar"
     if args.ri_bridge or "ri_fused_bridge" in options:
@@ -477,7 +490,8 @@ def _fixed_options(keys, name):
         return False
     if not _FIXED_INT8[name] and keys == {name, "ri_prompt"}:
         return True
-    return keys - {"ri_qsa"} == _FIXED_CHAIN | {name}
+    chain = _FIXED_CHAIN | {name}
+    return chain <= keys and keys - chain in (set(), {"ri_qsa"}, {"ri_join_qsa"})
 
 
 def _joined_reader(keys, draft):
@@ -511,6 +525,10 @@ def _attention_options(options, verify, draft):
         raise ValueError("Expected one verified native bridge for attention replay")
     expected = {source, "ri_join_attention"}
     chain = "ri_fused_gdn_tail" in options
+    if "ri_join_qsa" in options:
+        if options["ri_join_qsa"] is not True or {"ri_qsa", "ri_gdn", "ri_pages"} & options.keys():
+            raise ValueError("Expected only the joined QSA path with optional fused GDN tail")
+        expected.add("ri_join_qsa")
     if chain:
         expected.add("ri_fused_gdn_tail")
     if source == "ri_joined_bridge":
@@ -1089,6 +1107,15 @@ def validate_reports(
         raise RuntimeError("Incomplete acceleration reports from TP workers")
     if any(set(report) != set(options) for report in reports.values()):
         raise RuntimeError("Missing acceleration path in worker reports")
+    if "ri_join_qsa" in options:
+        if __package__:
+            from .ri_qsa_bridge_910a import validate
+        else:
+            from ri_qsa_bridge_910a import validate
+        src = options.get("ri_join_attention")
+        if verify is not True or options["ri_join_qsa"] is not True or src not in options:
+            raise RuntimeError("Expected verified joined QSA")
+        validate(reports, previous, tp, options[src][0] == "mtp", prompt_rows, output_rows, metrics)
     if "ri_tbe_fa" in options:
         if __package__:
             from .ri_tbe_fa_910a import validate
@@ -1419,7 +1446,7 @@ class FastWorker:
             {"hc", "stream_hc", *_BRIDGES},
             {"ri_gdn", "gdn", "ri_pages", "ri_gdn_tail"},
             {"ri_gdn_tail", "ri_projection"},
-            {"ri_qsa", "tbe_fa"},
+            {"ri_qsa", "tbe_fa", "ri_join_qsa"},
             {"ri_experts", "moe", *_INT8},
         )
         if not options or any(len(group & options.keys()) > 1 for group in groups):
@@ -1428,6 +1455,8 @@ class FastWorker:
             raise ValueError("Use recorded TBE alone with --check-fast")
         if _TP4_INT8 in options and len(options) != 1:
             raise ValueError("TP4 W8A8 is an exclusive AR check")
+        if "ri_join_qsa" in options and "ri_join_attention" not in options:
+            raise ValueError("Missing attention bridge for joined QSA")
         if "ri_join_attention" in options:
             _attention_options(options, verify, self.model_runner.speculator is not None)
         for name in _FIXED_INT8.keys() & options.keys():
@@ -1505,7 +1534,9 @@ class FastWorker:
             # The combined tail and attention bridge must be attached together
             # after their owner. No competing projection hook or second group.
             remaining = (
-                name for name in options if name not in ops and not (chain and name == "ri_fused_gdn_tail")
+                name
+                for name in options
+                if name not in ops and name != "ri_join_qsa" and not (chain and name == "ri_fused_gdn_tail")
             )
             for name in sorted(
                 remaining, key=lambda key: 2 if key == "ri_join_attention" else int(key in dependents)
@@ -1609,6 +1640,12 @@ class FastWorker:
                     op.install(path, verify=verify)
                     stack.callback(op.uninstall)
                     ops[name] = op
+            if "ri_join_qsa" in options:
+                if __package__:
+                    from .ri_qsa_bridge_910a import attach
+                else:
+                    from ri_qsa_bridge_910a import attach
+                ops["ri_join_qsa"] = attach(stack, ops["ri_join_attention"])
             if warm is not None:
                 if __package__:
                     from .ri_warm_910a import Warm

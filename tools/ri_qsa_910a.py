@@ -6,6 +6,7 @@ indexer, KV update, distributed reduction, or layer-transfer callbacks. Only a
 dense short prefix is eligible. An explicit sparse selection stays with vLLM.
 """
 
+import math
 from contextlib import ExitStack
 
 import torch
@@ -14,6 +15,65 @@ if __package__:
     from .ri_decode_910a import _record, _StreamBound
 else:
     from ri_decode_910a import _record, _StreamBound
+
+
+def check_schedule(steps, heads, draft, prompt, output, metrics, *, require):
+    """The next target prefix tells whether the prior verification rolled back."""
+    require(isinstance(steps, list) and 2 <= len(steps) <= 64, "incomplete schedule")
+    target, proposal, contexts = [], [], []
+    for i, span in enumerate(steps):
+        require(isinstance(span, list) and len(span) == 4 and all(type(v) is int for v in span), "bad step")
+        role, n, context, tree = span
+        rows = proposal if role else target
+        require(
+            0 <= role <= draft
+            and (not role or (i and steps[i - 1][:3] == [0, n, context]))
+            and n <= context <= 128
+            and tree == int(not role and heads == 2)
+            and ((n == context == prompt) if not rows else 1 <= n <= 1 + draft),
+            "wrong site or rows",
+        )
+        if not role:
+            if target:
+                require(n == 1 or steps[i - 1][0] == 1, "verification without draft")
+                rollback = contexts[-1] + n - context
+                require(0 <= rollback <= int(target[-1] == 2), "invalid target prefix after rollback")
+            contexts.append(context)
+        rows.append(n)
+    if draft:
+        require(
+            isinstance(metrics, dict)
+            and metrics.keys() == {"draft_tokens", "verified_tokens", "accepted_tokens", "rejected_tokens"}
+            and all(
+                type(x) in (int, float) and math.isfinite(x) and x >= 0 and x == int(x) for x in metrics.values()
+            ),
+            "missing MTP metrics",
+        )
+        # The scheduler may trim the last pair or allow physical run-ahead.
+        # Count only steps contributing to the visible answer, as for GDN.
+        generated, verified, accepted = 1, 0, 0
+        for i, n in enumerate(target[1:], 1):
+            if generated >= output:
+                break
+            if i + 1 < len(target):
+                take = n - 1 - (contexts[i] + target[i + 1] - contexts[i + 1])
+            else:
+                take = metrics["accepted_tokens"] - accepted
+            require(0 <= take < n, "impossible acceptance")
+            accepted += take
+            verified += n - 1
+            generated += 1 + take
+        require(
+            0 < verified <= metrics["draft_tokens"] <= len(proposal)
+            and metrics["verified_tokens"] == verified
+            and metrics["accepted_tokens"] == accepted
+            and verified == accepted + metrics["rejected_tokens"]
+            and generated >= output,
+            "MTP schedule disagrees with QSA",
+        )
+    else:
+        require(metrics is None and len(target) >= output, "incomplete AR execution")
+    return target, proposal
 
 
 class _Attention(_StreamBound):
