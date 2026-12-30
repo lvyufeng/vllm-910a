@@ -59,7 +59,7 @@ class _TailRegion(pages._PagedRegion):
         shard = F.linear(self.core.view(self.n, -1), self.weight)
         self.result.copy_(self.reduce(shard))
 
-    def _run(self, replay):
+    def _poison(self):
         for t in (
             self.physical,
             *self.inputs[:2],
@@ -71,6 +71,9 @@ class _TailRegion(pages._PagedRegion):
             self.result,
         ):
             t.fill_(float("nan"))
+
+    def _run(self, replay):
+        self._poison()
         replay()
 
     def _replay(self, replay, slots, offset, publish):
@@ -191,19 +194,23 @@ class GdnTail(pages.PagedGdn):
     def _copy_core(self, core, region):
         core.copy_(region.core)
 
+    def _execute(self, region, replay, layer, original, slots, offset, x, b, a, z):
+        if replay is None or self.verify:
+            replay = region.checked(
+                replay, layer, original, self.agree, slots, offset, x, b, a, z, record=self._record
+            )
+            self.checked += 1
+        else:
+            replay()
+        return replay
+
     def __call__(self, layer, original, slots, offset, x, b, a, z, core):
         if self.pending is not None:
             raise RuntimeError("Unconsumed GDN projection")
         try:
             region, replay = self._prepare(layer, slots, offset, x, b, a, z, core)
             first = replay is None
-            if first or self.verify:
-                replay = region.checked(
-                    replay, layer, original, self.agree, slots, offset, x, b, a, z, record=self._record
-                )
-                self.checked += 1
-            else:
-                replay()
+            replay = self._execute(region, replay, layer, original, slots, offset, x, b, a, z)
             self._copy_core(core, region)
             self.pending = layer, core, region
             if first:

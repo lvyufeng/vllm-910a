@@ -7,6 +7,7 @@ The transaction covers only this GDN site's selected pages through its HC
 handoff, not earlier layers, the rest of the MLP or external connector saves.
 """
 
+import hashlib
 from contextlib import ExitStack
 from functools import partial
 
@@ -20,6 +21,17 @@ else:
 
 
 equal = attention._bitwise_equal
+
+
+def _stamp(*tensors):
+    # Rank-local evidence only. Never save outputs for a later request, nor
+    # compare physical addresses or bytes outside the live history across runs.
+    digest = hashlib.sha256()
+    for tensor in tensors:
+        t = tensor.detach().cpu().contiguous()
+        digest.update(str((t.dtype, tuple(t.shape))).encode())
+        digest.update(t.reshape(-1).view(torch.uint8).numpy())
+    return digest.digest()
 
 
 class _Region(fused._Region):
@@ -37,7 +49,7 @@ class _Region(fused._Region):
         self.result = self.hc.outputs[0]
         self.layout_at_capture = self._layout()
         self.reference_hc = None
-        self.hc_checks = 0
+        self.hc_checks = self.reuses = 0
 
     def _project(self):
         self.result.copy_(self.reduce(self.hc.local_shard()))
@@ -94,10 +106,66 @@ class _Region(fused._Region):
 
         return super().checked(replay, layer, oracle, agree, slots, offset, *args, record=record, retain=retain)
 
-    def _run(self, replay):
+    def _poison(self):
         for value in (self.hc.scale, *self.hc.outputs[1:]):
             value.fill_(float("nan"))
-        super()._run(replay)
+        super()._poison()
+
+    def history_stamp(self, prior, offset):
+        conv, *states = prior
+        history = conv if conv.shape[1] == self.inputs[2].shape[1] else conv.T
+        return _stamp(history[offset : offset + 3], states[offset], *self.inputs[2:], self.z, *self.hc.inputs[1:])
+
+    def result_stamp(self):
+        # Include the actual gathered history, unrounded native prefixes and
+        # packed writes. A correct FP16 page can conceal a damaged FP32 column.
+        return _stamp(
+            *self.inputs[:2],
+            self.ssm.steps[0].source,
+            *(t for step in self.ssm.steps for t in (*step.args[:5], step.column, step.raw)),
+            *self.states,
+            self.out,
+            self.window,
+            self.updates,
+            *self.hc.inputs,
+            self.hc.scale,
+            *self.hc.outputs,
+        )
+
+    def prepare_repeat(self, slots, offset, prior, expected):
+        self._check_route(slots, offset, False)
+        if self.history_stamp(prior, offset) != expected:
+            raise RuntimeError("Changed GDN history or operands")
+        saved = tuple(t.clone() for t in prior)
+        # Arm rollback *before* granting write access. All setup, including
+        # poison, is inside the pre-sum vote, not the collective launch.
+        self.join.tail.receipt = self, slots, offset, prior, saved, None
+        self.ssm.poison()
+        self._poison()
+        self.route(slots, offset, True)
+        self._check_route(slots, offset, True)
+
+    def check_repeat(self, expected):
+        tail = self.join.tail
+        _, slots, offset, prior, saved, _ = tail.receipt
+        self._check_route(slots, offset, True)
+        if self.result_stamp() != expected:
+            raise RuntimeError("GDN replay differs from checked request")
+        # Use this request's untouched conv suffix and unused SSM column, not
+        # those of the original request. They can contain arbitrary bytes.
+        conv = saved[0].clone()
+        wide = conv if conv.shape[1] == self.window.shape[1] else conv.T
+        wide[: len(self.window)].copy_(self.window)
+        if not equal(self.physical, conv):
+            raise RuntimeError("Changed GDN packed window")
+        committed = (conv, *self.updates.clone().unbind(), *saved[1 + self.n :])
+        tail.receipt = self, slots, offset, prior, saved, committed
+        # A short-lived independent copy protects the gap between the custom
+        # op, the projection call and actual consumption by the HC mixer.
+        self.reference_hc = tuple(
+            t.detach().to("cpu", copy=True) for t in (*self.hc.inputs, self.hc.scale, *self.hc.outputs)
+        )
+        return tail.validate(self)
 
     def _compare(self, *args):
         errors = super()._compare(*args)
@@ -113,11 +181,64 @@ class _Tail(fused.FusedGdnTail):
         self.region_type = partial(_Region, driver=driver, agree=self.agree, join=join)
         self.receipt = None
         self.handoffs = 0
+        self.proofs = {}
 
-    def _prepare(self, *args):
-        region, replay = super()._prepare(*args)
-        self.join._check("GDN operands", region.stage_hc)
+    def _prepare(self, layer, slots, offset, *args):
+        region, replay = super()._prepare(layer, slots, offset, *args)
+
+        def stage():
+            warm = self.join.warm
+            tag = region.stage_hc()
+            if warm is None:
+                return tag
+            warm.page(region.index, region.n, len(slots), offset)
+            # Qualification and reuse have different collective sequences.
+            return tag, warm.request, warm.steps, warm.reusing
+
+        self.join._check("GDN operands", stage)
         return region, replay
+
+    def _execute(self, region, replay, layer, original, slots, offset, *inputs):
+        warm = self.join.warm
+        if warm is None:
+            return super()._execute(region, replay, layer, original, slots, offset, *inputs)
+        key = warm.steps, region.index
+        if not warm.reusing:
+            replay = super()._execute(region, replay, layer, original, slots, offset, *inputs)
+
+            def qualify():
+                if key in self.proofs:
+                    raise RuntimeError("Duplicate GDN qualification")
+                saved = self.receipt[4]
+                self.proofs[key] = (
+                    id(region),
+                    id(replay),
+                    region.history_stamp(saved, offset),
+                    region.result_stamp(),
+                )
+                return key
+
+            self.join._check("GDN qualification", qualify)
+            return replay
+
+        def prepare():
+            owner, call, history, _ = self.proofs[key]
+            if replay is None or owner != id(region) or call != id(replay):
+                raise RuntimeError("Unqualified GDN recording")
+            conv, ssm = region.pools
+            prior = (conv[slots[0]], *(ssm[i] for i in slots))
+            region.prepare_repeat(slots, offset, prior, history)
+            return key
+
+        def submit():
+            replay()
+            return region.check_repeat(self.proofs[key][3])
+
+        self.join._check("GDN before repeat", prepare)
+        self.join._check("GDN repeat", submit)
+        region.replays += 1
+        region.reuses += 1
+        return replay
 
     def _record(self, region):
         # Warm-up also submits a sum. A deferred error after that sum must
@@ -180,7 +301,10 @@ class _Tail(fused.FusedGdnTail):
         join.ready = index, ctx, hidden, output, injection, region.hc
         join.pending = self.pending = None
         self.projections += 1
-        join.checked += 1
+        if join.warm is not None and join.warm.reusing:
+            join.reused += 1
+        else:
+            join.checked += 1
         return output, None
 
     def finish(self, *, rollback):
@@ -200,7 +324,7 @@ class _Tail(fused.FusedGdnTail):
         if (
             self.receipt is not None
             or self.calls != self.handoffs
-            or any(region.replays != region.hc_checks for region, _ in self.graphs.values())
+            or any(region.replays != region.hc_checks + region.reuses for region, _ in self.graphs.values())
         ):
             raise RuntimeError("Incomplete paged GDN/HC handoff")
         return dict(
@@ -210,6 +334,7 @@ class _Tail(fused.FusedGdnTail):
         )
 
     def close(self):
+        self.proofs.clear()
         try:
             self.finish(rollback=True)
         finally:

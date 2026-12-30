@@ -10,7 +10,45 @@ import torch.distributed as dist
 from test_ri_warm import WARM, RepeatLab, assert_same, corrupt_route
 
 
-def _worker(rank, root):
+def _check_paged(rank, folder, reduce, gather, agree):
+    from test_ri_warm_pages import TAIL, WarmPages
+
+    for fault in ("history", "prefix", "post_hc"):
+        with pytest.MonkeyPatch.context() as patch, ExitStack() as scope, torch.inference_mode():
+            lab = WarmPages(patch, scope, folder, rank=rank, reduce=reduce, agree=agree)
+            lab.start()
+            first = lab.run()
+            before = lab.validate(gather(lab.worker.fast_stats_910a()))
+            assert lab.private_calls == 546 and lab.upstream_calls == 246
+            lab.schedule(2)
+            assert_same(first, lab.run())
+            current = lab.validate(gather(lab.worker.fast_stats_910a()), before)
+            assert [v[TAIL]["remaps"] for _, v in sorted(current.items())] == [30, 0] * 4
+            assert current[rank][WARM]["page_reuses"] == 60
+            assert lab.private_calls == 708 and lab.upstream_calls == 330
+            assert lab.tail.handoffs == 120 and lab.driver.lib.steps == 270
+            lab.schedule(3)
+            for n, seed in ((3, 100), (2, 110)):
+                lab.step(n, seed)
+                lab.step(n, seed + 1, draft=True)
+            if rank == 5:
+                lab.fault = fault
+                if fault == "history":
+                    lab.blocks.layers[0].linear_attn.kv_cache[1][lab.slots[1]].zero_()
+            pool = lab.pool[0][0].clone()
+            private, normal = lab.private_calls, lab.upstream_calls
+            with pytest.raises(RuntimeError, match="Attention bridge"):
+                lab.step(1, 120)
+            # Stale history fails *before* the sum. Deferred FP32 or HC
+            # damage fails after it but before expert dispatch on every rank.
+            assert lab.private_calls == private + int(fault != "history") and lab.upstream_calls == normal
+            assert lab.tail.handoffs == 150 and lab.check.closed and lab.tail.receipt is None
+            assert torch.equal(lab.pool[0][0], pool)
+            lab.close()
+        dist.barrier()
+
+
+def _worker(rank, root, paged=False):
     torch.set_num_threads(1)
     timeout = timedelta(seconds=120)
     store = dist.FileStore(str(root / "store"), 8)
@@ -37,6 +75,9 @@ def _worker(rank, root):
 
         def agree(tag):
             return {i: item for i, item in enumerate(gather(tag)) if item}
+
+        if paged:
+            return _check_paged(rank, folder, reduce, gather, agree)
 
         with pytest.MonkeyPatch.context() as patch, ExitStack() as scope, torch.inference_mode():
             lab = RepeatLab(patch, scope, folder, rank=rank, reduce=reduce, agree=agree)
@@ -86,3 +127,9 @@ def test_tp8_qualified_replay_stops_before_bad_expert_sum(tmp_path, monkeypatch)
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     torch.multiprocessing.spawn(_worker, args=(tmp_path,), nprocs=8, join=True)
+
+
+def test_tp8_paged_reuse_restores_all_ranks(tmp_path, monkeypatch):
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo")
+    monkeypatch.setenv("OMP_NUM_THREADS", "1")
+    torch.multiprocessing.spawn(_worker, args=(tmp_path, True), nprocs=8, join=True)

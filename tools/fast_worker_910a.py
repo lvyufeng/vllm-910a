@@ -146,7 +146,7 @@ def add_options(parser):
     group.add_argument(
         "--time-ri-joined",
         action="store_true",
-        help="TP8 only: check one full request before timing identical requests through both joined graphs",
+        help="TP8 only: check one request before timing both joined graphs, optionally with --ri-fused-gdn-tail",
     )
     attention = group.add_mutually_exclusive_group()
     attention.add_argument(
@@ -407,11 +407,12 @@ def configuration(args):
         if (
             (options and not args.ri_join_attention)
             or args.tp_size != 8
-            or not args.check_fast
+            or not (args.check_fast or timing)
             or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
         ):
             raise ValueError(
-                "Use --ri-fused-gdn-tail alone or with --ri-join-attention, TP8, --check-fast and unchunked 3..16 row prompts"
+                "Use --ri-fused-gdn-tail alone or with --ri-join-attention, TP8, --check-fast and unchunked 3..16 row prompts; "
+                "--time-ri-joined is only available with both joins"
             )
         options["ri_fused_gdn_tail"] = _tail_paths(args.ri_fused_gdn_tail)
     if args.ri_int8_prompt:
@@ -469,7 +470,7 @@ def _warm_options(options, verify, draft):
     spec = options["ri_warm"]
     if (
         verify is not False
-        or set(options) != {"ri_warm", "ri_join_attention", "ri_joined_bridge", reader}
+        or options.keys() - {"ri_fused_gdn_tail"} != {"ri_warm", "ri_join_attention", "ri_joined_bridge", reader}
         or options["ri_join_attention"] != "ri_joined_bridge"
         or not isinstance(spec, (tuple, list))
         or len(spec) != 3

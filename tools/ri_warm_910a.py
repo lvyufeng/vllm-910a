@@ -14,6 +14,7 @@ from contextlib import contextmanager
 
 _ATTENTION = "ri_join_attention"
 _JOINED = "ri_joined_bridge"
+_TAIL = "ri_fused_gdn_tail"
 _WARM = "ri_warm"
 _TARGET_HEAD, _DRAFT_HEAD = 41, 42
 
@@ -41,6 +42,9 @@ class Warm:
     def __init__(self, stack, ops, spec, draft):
         self.prompt, _, self.limit = spec
         self.attention, self.joined = ops[_ATTENTION], ops[_JOINED]
+        self.tail = ops.get(_TAIL)
+        self.pages = []
+        self.page_steps = 0
         live = ops[_reader(draft)]
         self.models = (live.target, live.draft) if draft else (live,)
         self.hooks = {}
@@ -110,6 +114,19 @@ class Warm:
         # Preserve object identity as well as counts. Individual regions guard
         # the actual tensor addresses and stream before every replay.
         tables = [attention.graphs, joined.graphs, *(m.graphs[0].routes.graphs for m in self.models)]
+        _require(getattr(attention, "tail", None) is self.tail, "wrong GDN owner")
+        if self.tail is not None:
+            tail = self.tail
+            _require(
+                tail.join is attention
+                and tail.verify
+                and not tail.closed
+                and tail.pending is tail.receipt is None
+                and len(tail.proofs) == tail.checked == 30 * len(self.pages)
+                and tail.calls == tail.handoffs == self.request * tail.checked,
+                "incomplete GDN handoff",
+            )
+            tables.extend((tail.graphs, tail.proofs))
         tables.extend(h.graph.graphs for h in self.hooks)
         return tuple(
             {key: (id(value), id(getattr(value, "replay", None))) for key, value in table.items()}
@@ -140,6 +157,22 @@ class Warm:
             _require(index == self.next_layer and self.rows == n, "out-of-order attention")
         self.expected = index, n
         self.next_layer = 0 if index >= 39 else index + 1
+
+    def page(self, index, n, columns, offset):
+        # All 30 sites already vote on the same span. Freeze only the logical
+        # choice of column; the allocator remains free to move physical pages.
+        self.attend(index, n)
+        span = [n, columns, offset]
+        if index == 0:
+            previous = self.pages[self.page_steps - 1][0] if self.page_steps else 1
+            _require(n <= columns <= len(self.models) and offset < previous, "invalid GDN recovery")
+            if not self.reusing:
+                self.pages.append(span)
+            self.page_steps += 1
+        _require(
+            0 < self.page_steps <= len(self.pages) and self.pages[self.page_steps - 1] == span,
+            "changed GDN recovery",
+        )
 
     def reject(self, phase):
         self.attention._reject(phase, RuntimeError("invalid repeated dispatch"))
@@ -265,7 +298,7 @@ class Warm:
         else:
             self.frozen = current
         self.active = False
-        return dict(
+        report = dict(
             request=self.request,
             schedule=[e.copy() for e in self.schedule],
             route_matches=self.route_matches,
@@ -273,12 +306,19 @@ class Warm:
             attention_reuses=self.attention.reused,
             expert_reuses=self.replays,
         )
+        if self.tail is not None:
+            _require(self.page_steps == len(self.pages) > 0, "missing GDN recovery steps")
+            report.update(
+                pages=[s.copy() for s in self.pages],
+                page_reuses=sum(r.reuses for r, _ in self.tail.graphs.values()),
+            )
+        return report
 
     def arm(self, request):
         def ready():
             _require(type(request) is int and request == self.request + 1 <= self.limit, "wrong request number")
             _require(not self.active and self.frozen is not None and self._bindings() == self.frozen, "not ready")
-            return request, self.schedule
+            return request, self.schedule, self.pages
 
         self.attention._check("arm", ready)
         self.joined.verify = self.joined.eager.verify = False
@@ -286,7 +326,7 @@ class Warm:
             hook.graph.verify = False
             if site < _TARGET_HEAD:
                 hook.graph.guard_replay = True
-        self.steps = 0
+        self.steps = self.page_steps = 0
         self.request = request
         self.reusing = self.active = True
 
@@ -294,6 +334,7 @@ class Warm:
         self.active = False
         self.closed = True
         self.routes.clear()
+        self.pages.clear()
         self.extents.clear()
         self.hooks.clear()
         self.frozen = self.pending = None
@@ -304,11 +345,23 @@ class Warm:
 _WORK = {"calls", "rows", "draft_calls", "draft_rows"}
 _BRIDGE_WORK = _WORK | {"prefills"}
 _READER_WORK = {"calls", "rows", "route_checks", "route_rows", "head_calls", "head_rows"}
+_READER_FIELDS = _READER_WORK | {
+    "layers",
+    "graphs",
+    "verify_calls",
+    "first_checks",
+    "head_checked",
+    "head_graphs",
+    "fallbacks",
+    "route_audits",
+    "route_graphs",
+}
 _SCALED = {
     _ATTENTION: _BRIDGE_WORK | {"prefill_rows", "gdn_calls", "qsa_calls", "handoffs"},
     _JOINED: _BRIDGE_WORK | {"eager_calls", "eager_gates", "joined", "handoff_checks"},
+    _TAIL: {"calls", "rows", "prefills", "prefill_rows", "projections", "second_column", "hc_handoffs"},
 }
-_ERRORS = {"hc_fp16_max", "bridge_fp16_max", "eager_fp16_max"}
+_ERRORS = {"hc_fp16_max", "bridge_fp16_max", "eager_fp16_max", "max_abs_raw", "max_abs_prefix"}
 
 
 def _baseline(report, request, draft):
@@ -317,8 +370,12 @@ def _baseline(report, request, draft):
         if path == _WARM:
             continue
         scaled = _SCALED.get(path, _READER_WORK)
-        if draft and path == _reader(draft):
-            scaled = scaled | {"draft_" + k for k in _READER_WORK}
+        if path == _reader(draft):
+            required = _READER_FIELDS
+            if draft:
+                scaled = scaled | {"draft_" + k for k in _READER_WORK}
+                required = required | {"draft_" + k for k in required}
+            _require(isinstance(fields, dict) and required == fields.keys(), "wrong INT8 counters")
         _require(isinstance(fields, dict) and scaled <= fields.keys(), "missing counters")
         row = result[path] = {}
         for key, value in fields.items():
@@ -330,10 +387,19 @@ def _baseline(report, request, draft):
                 _require(value % request == 0, "unequal work across repeats")
                 value //= request
             row[key] = value
+        if path == _TAIL:
+            # The first request runs twice (dry, commit); all others run once.
+            _require(row.get("replays") == (request + 1) * row["calls"], "wrong GDN replay count")
+            row["replays"] = 2 * row["calls"]
+            # Allocation is rank-local, not repeated work. Check its deltas
+            # separately, omitting it from the normalized comparison only.
+            _require("remaps" in row, "missing remaps")
+            row["remaps"] = 0
     return result
 
 
-def _check_schedule(schedule, reader, draft, prompt, output, metrics):
+def _check_schedule(schedule, base, draft, prompt, output, metrics):
+    reader = base[_reader(draft)]
     _require(isinstance(schedule, list) and 2 <= len(schedule) <= 128, "missing schedule")
     events = {0: [], _TARGET_HEAD: []}
     if draft:
@@ -344,6 +410,8 @@ def _check_schedule(schedule, reader, draft, prompt, output, metrics):
         )
         site, n = event
         _require(site in events, "unexpected model")
+        if site in (_TARGET_HEAD, _DRAFT_HEAD):
+            _require(len(events[site]) < len(events[0 if site == _TARGET_HEAD else 40]), "premature head")
         events[site].append(n)
     _require(schedule[0] == [0, prompt], "expected target prefill first")
     for prefix, count, site, head in (("", 40, 0, _TARGET_HEAD), ("draft_", 1, 40, _DRAFT_HEAD)):
@@ -358,6 +426,11 @@ def _check_schedule(schedule, reader, draft, prompt, output, metrics):
             _require(0 < len(heads) <= len(rows) and all(n == 1 for n in heads), "wrong proposal head rows")
         else:
             _require(heads == [1, *rows[1:]], "wrong target head rows")
+        for name, sites in ((_ATTENTION, 40), (_JOINED, 39)):
+            for key, value in (("calls", len(rows) - 1), ("rows", sum(rows[1:]))):
+                d = base[name]["draft_" + key]
+                actual = d if site else base[name][key] - d
+                _require(actual == value * (1 if site else sites), "wrong joined decode schedule")
         for key, value in dict(
             calls=count * len(rows),
             rows=count * sum(rows),
@@ -387,6 +460,52 @@ def _check_schedule(schedule, reader, draft, prompt, output, metrics):
         )
     else:
         _require(metrics is None and output <= len(events[0]), "inconsistent AR progress")
+    return events[0][1:]
+
+
+def _check_pages(report, before, base, rows, draft, output, metrics):
+    spans = report[_WARM].get("pages")
+    _require(isinstance(spans, list) and len(spans) == len(rows), "missing GDN steps")
+    if before is not None:
+        _require(spans == before[_WARM]["pages"], "changed GDN recovery")
+    previous = 1
+    for n, span in zip(rows, spans, strict=True):
+        _require(
+            isinstance(span, list)
+            and len(span) == 3
+            and all(type(v) is int for v in span)
+            and span[0] == n
+            and n <= span[1] <= 1 + draft
+            and 0 <= span[2] < min(span[1], previous),
+            "invalid GDN span",
+        )
+        previous = n
+    calls = 30 * len(rows)
+    remaps = report[_TAIL]["remaps"] - (before[_TAIL]["remaps"] if before else 0)
+    _require(0 <= remaps <= calls - (0 if before else 30), "impossible GDN remap count")
+    _require(
+        base["calls"] == calls
+        and base["rows"] == 30 * sum(rows)
+        and base["second_column"] == 30 * sum(s[2] for s in spans),
+        "wrong GDN coverage",
+    )
+    if not draft:
+        return
+    # Recovery at step i+1 records acceptance at i. The final physical step
+    # need not have a successor. Do not count speculative work after length.
+    generated, verified, accepted = 1, 0, 0
+    for i, n in enumerate(rows):
+        if generated >= output:
+            break
+        take = spans[i + 1][2] if i + 1 < len(rows) else metrics["accepted_tokens"] - accepted
+        _require(0 <= take < n, "invalid GDN acceptance")
+        accepted += take
+        verified += n - 1
+        generated += 1 + take
+    _require(
+        generated >= output and verified == metrics["verified_tokens"] and accepted == metrics["accepted_tokens"],
+        "GDN recovery differs from MTP decisions",
+    )
 
 
 def validate(reports, previous, tp, spec, draft, prompt, output, metrics):
@@ -409,7 +528,7 @@ def validate(reports, previous, tp, spec, draft, prompt, output, metrics):
                 "changed coverage after qualification",
             )
         reader = base[_reader(draft)]
-        _check_schedule(schedule, reader, draft, prompt, output, metrics)
+        rows = _check_schedule(schedule, base, draft, prompt, output, metrics)
         attn, experts = base[_ATTENTION]["calls"], base[_JOINED]["calls"]
         counts = dict(
             request=request,
@@ -418,8 +537,13 @@ def validate(reports, previous, tp, spec, draft, prompt, output, metrics):
             attention_reuses=(request - 1) * attn,
             expert_reuses=(request - 1) * experts,
         )
+        extra = {"schedule"}
+        if _TAIL in base:
+            _check_pages(report, before, base[_TAIL], rows, draft, output, metrics)
+            extra.add("pages")
+            counts["page_reuses"] = (request - 1) * base[_TAIL]["calls"]
         _require(
-            set(warm) == counts.keys() | {"schedule"}
+            set(warm) == counts.keys() | extra
             and all(type(warm[k]) is int and warm[k] == v for k, v in counts.items()),
             "wrong replay counts",
         )
@@ -448,8 +572,10 @@ class Timing:
             type(elapsed) in (float, int) and math.isfinite(elapsed) and elapsed > 0, "invalid generate duration"
         )
         if request == 1:
+            self.paged = _TAIL in reports[0]
             self.tokens = tuple(tokens)
             self.metrics = dict(metrics) if metrics is not None else None
+        _require(all((_TAIL in report) == self.paged for report in reports.values()), "changed paging mode")
         _require(self.tokens == tuple(tokens) and self.metrics == metrics, "tokens or MTP decisions changed")
         if request < self.repeats:
             ranks = engine.collective_rpc("arm_ri_reuse_910a", args=(request + 1,))
@@ -464,6 +590,7 @@ class Timing:
             scope="generate",
             tp=8,
             mode="mtp" if self.draft else "ar",
+            paged_gdn=self.paged,
             prompt_rows=len(self.prompt),
             output_rows=self.output,
             checked_s=checked,
