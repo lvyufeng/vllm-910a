@@ -375,6 +375,26 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 timeout -k 15s 750s ./run.sh -m probe_
 
 实际模型需先通过前一节的 `--check-pair-int8` 对照，再另起进程，将该参数**替换**为 `--check-ordered-pair-int8`，保留 `--ri-int8`、`--ri-device-routes` 和 `--check-fast`。不加该新参数则不开启新检查。`ordered_pair_int8` 每步应有 72 次中间值核对、4 次私有即时专家调用、4 次路由专家输出核对和 2 次路由快照。两次私有即时执行、即时与回放、两次回放均须逐位相同。`live_eager` 和 `live_ri` 分别记录实际路径与私有即时、实际路径与回放的差异，两份统计必须一致，**允许非零**。这部分不等于上游数值通过，更不表示可替换计算。移除全部诊断与加速参数才回到默认路径。
 
+#### 在合成双层图中录制融合递推
+
+**只完成了 CPU 对照与主机发射层测试，尚未在 910A 上编译、执行这版录制接口。** [融合递推对照](../../tools/ri_pair_gdn_910a.py)只用于上面的独立合成探针，不是启动模型时的 `--fused-gdn`。先单独核验不加 `--pair-gdn` 的定序对照，再在相同设备环境和相同分片种子下运行融合分支。使用可信的本地源码和新的输出目录；旧版只有即时发射入口，不能用于录制。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
+gdn_out="$PWD/build/gdn-pair-ri"
+test ! -e "$gdn_out" && make -C native/fused_gdn OUT="$gdn_out" -j2 || exit 1
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 timeout -k 15s 750s ./run.sh -m probe_ri_joined_tp8_910a \
+    --int8-moe "$PWD/build/int8_moe/lib910a_moe.so" --hc "$PWD/build/fused_hc/lib910a_hc.so" \
+    --synthetic --check-pair --ordered-pair --pair-gdn "$gdn_out/lib910a_gdn.so"
+```
+
+[主机录制入口](../../native/fused_gdn/launch.c)与即时入口共用同一个设备递推核。每次发射只处理一个词元、4 个头，K 和 V 均为 128。门控各用 8 个 FP32 数，后 4 个补零。单行产生一列状态；双行首列写到私有缓冲，第二次发射从首列继续，两个前缀分别保存。图不持有活跃页的地址。每个词元的预热和录制参数块相互独立，录制参数保留至图销毁。
+
+- **原算法与融合即时计算**：先在相同输入上用原始 FP32 递推核对融合即时结果和所有前缀，逐层投票后才允许更新合成参考页。对这组小幅度合成数据只接受绝对差不超过 `2e-5`，不使用相对容差。八卡汇总分别报告 `gdn_max_abs_raw` 和 `gdn_max_abs_prefix`。该门限不代表实际模型的误差预算。
+- **融合即时计算与录图回放**：不放宽上一节的逐位判据。另核对进入归一化前的 FP32 输出、两组门控及其补零、Q/K/V、初始状态和每一列原生状态。每次回放前覆盖私有写区，检查第二列恢复和整池隔离，防止沿用旧结果。仅在八份报告全部通过后输出 `synthetic_fused_gdn_pair_per_rank`，每卡应有 6 个录制描述符、16 个合成参考段共 24 行、48 行私有即时参考和 48 次回放原始行核对。
+
+本机测试用 C 编译器和最小运行时替身检查参数生命周期，用 CPU 模拟设备递推、专家和通信；不验证设备内核的编译、数值或性能。去掉 `--pair-gdn` 可恢复普通定序探针。该选项与 `--model` 互斥，不改变模型服务。
+
 ### 八卡草稿后半段定序对照
 
 [草稿对照工具](../../tools/ri_draft_910a.py)从草稿 QSA 门控后的本地 512 维输入开始，单图包含输出投影和归约、HC 合并与混合、路由和共享专家、第二次归约、末端 HC 混合。它只在草稿实例上暂存本步输入，原始投影、两次 HC 调用及其返回值都保留。嵌入、QSA 索引和缓存更新、词表投影、采样、接受和回滚不在这张图里。

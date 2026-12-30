@@ -2,7 +2,7 @@
 // Adapted from the old 910A stack's
 // patches/qwen4_ascend/fused/gdn_recurrent_chunk_kernel.cpp (Apache-2.0).
 // The Python launcher owns all callers, dynamic state slots and two-slot
-// rollback; this DSO only exposes the eager, single-segment recurrence.
+// rollback; both host launchers use this same single-segment recurrence.
 
 /*
  * Fused Gated DeltaNet recurrence kernel for Ascend 910A (dav-c100).

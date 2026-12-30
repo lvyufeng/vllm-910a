@@ -21,6 +21,10 @@ from tools import probe_ri_pair_tp8_910a as probe
     + [(True, f) for f in (None, "qkvz", "shared", "ssm1", "oracle", "snapshot", "weights", "live")],
 )
 def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, fault):
+    _exercise_pair(monkeypatch, ordered, fault)
+
+
+def _exercise_pair(monkeypatch, ordered, fault, make_driver=None):
     monkeypatch.setenv("TASK_QUEUE_ENABLE", "0")
     stream = NS(npu_stream=70)
     npu = NS(
@@ -64,13 +68,27 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, faul
                     tensors = (getattr(sample.oracle, name), getattr(cmd.graph.op, name), buf)
                     assert len({t.data_ptr() for t in tensors}) == 3
         with _record(stream, region, fault) as replay:
+            if driver is not None:
+                for sample in region.samples:
+                    driver.install_replay(sample.ssm)
+            count = 0
 
             def run():
+                nonlocal count
+                count += 1
                 for sample in region.samples:
                     graph = sample.command.graph
                     assert not graph.ids.any() and not graph.weights.any() and not graph.x.any()
                     assert (graph.out == -1024).all()
                 replay()
+                if driver is not None and count == 2:
+                    step = region.samples[1].ssm.steps[-1]
+                    if fault == "raw":
+                        step.raw[0, 0, 1] = float("nan")
+                    if fault == "prefix":
+                        step.source[0, 0, 0] += 1
+                    if fault == "padding":
+                        step.beta[7] = 1
                 if fault == "page":
                     region.blocks[0].raw[0, 0] = 12
                 if fault == "route":
@@ -86,14 +104,22 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, faul
     monkeypatch.setattr(probe.pair.segment, "_record", record)
     hc = load_overlay("models/qwen4_exp/hc_910a.py")
     gdn = load_overlay("attention/gdn_910a.py")
+    driver = make_driver(gdn) if make_driver else None
     votes = []
 
     def agree(errors):
         votes.append(errors)
+        if fault == "gdn-peer" and len(votes) == 9:
+            return {4: ["raw peer mismatch"]}
         return {5: ["isolation"]} if fault == "peer" and len(votes) == 7 else {}
 
     def verify():
-        return probe.verify(hc, gdn, 3, ops, lambda x: x * 8, lambda x: x.mul_(8), agree, ordered=ordered)
+        try:
+            return probe.verify(
+                hc, gdn, 3, ops, lambda x: x * 8, lambda x: x.mul_(8), agree, ordered=ordered, driver=driver
+            )
+        finally:
+            assert gdn._fused_ssm is None
 
     if fault:
         if fault == "coverage":
@@ -107,6 +133,10 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, faul
                 "snapshot": "Ordered pair staging failed",
                 "weights": "weight storage changed",
                 "live": "synthetic reference changed.*4.shared",
+                "raw": "raw replay mismatch.*block 5: vector or raw output at token 1",
+                "prefix": "raw replay mismatch.*block 5: native state at token 0",
+                "padding": "raw replay mismatch.*block 5: padded gate at token 1",
+                "gdn-peer": "raw replay mismatch.*raw peer mismatch",
             }[fault]
             if ordered
             else "isolation|differs from eager|Incomplete two-block"
@@ -118,14 +148,20 @@ def test_checked_pair_replays_with_disposable_readers(monkeypatch, ordered, faul
             return
     else:
         stats = verify()
-        assert stats == (probe.ORDERED_EXPECTED if ordered else probe.EXPECTED)
+        if driver is None:
+            assert stats == (probe.ORDERED_EXPECTED if ordered else probe.EXPECTED)
+        else:
+            assert probe.complete(stats, True, True)
+            assert stats["gdn_descriptors"] == 6 and stats["gdn_raw_checks"] == 48
+            assert stats["gdn_live_rows"] == 24 and stats["gdn_eager_rows"] == 48
+            assert max(stats[k] for k in probe.GDN_ERRORS) < 1e-5
         if ordered:
             assert stats["frozen"] == 0 and stats["internal_checks"] == 576 and stats["eager_experts"] == 32
             assert not any(d["changed"] for d in stats["drift"].values())
         assert stats["routed_checks"] == 32 and stats["replays"] == 16
         assert stats["injection_checks"] == 32
         assert stats["rows"] == 12 and stats["second_column"] == 3 and stats["remaps"] == 6
-        assert len(votes) == 56 and not any(votes)
+        assert len(votes) == (80 if driver else 56) and not any(votes)
         assert all(op.calls == 8 and len(op.lib.calls) == 4 for op in ops)
     assert readers and all(r.closed and r.routes.closed for r in readers)
 

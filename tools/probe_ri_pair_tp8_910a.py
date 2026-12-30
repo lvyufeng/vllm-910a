@@ -9,6 +9,7 @@ two replays of the *same* two-block recording against every eager boundary.
 
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from math import isfinite
 from types import SimpleNamespace as NS
 
 import torch
@@ -16,10 +17,12 @@ import torch.nn.functional as F
 
 if __package__:
     from . import ri_ordered_pair_910a as ordered_pair
+    from . import ri_pair_gdn_910a as fused_pair
     from . import ri_pair_int8_910a as pair
     from .probe_ri_pages_910a import pool
 else:
     import ri_ordered_pair_910a as ordered_pair
+    import ri_pair_gdn_910a as fused_pair
     import ri_pair_int8_910a as pair
     from probe_ri_pages_910a import pool
 
@@ -323,7 +326,9 @@ def _step(check, hc, gdn, draw, n, request, resume):
     return injection_checks
 
 
-def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False):
+def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False, driver=None):
+    if driver is not None and (not ordered or driver.gdn is not gdn):
+        raise ValueError("Fused GDN requires the synthetic ordered pair and the matching GDN module")
     ctx = NS(attn_metadata={})
     device = ops[0].device
     with ExitStack() as stack:
@@ -335,6 +340,9 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False):
         blocks = tuple(_block(i, rank, reader, eager, ordered=ordered) for i, reader in enumerate(readers))
         hooks = tuple(block.mlp.experts.routed_experts.quant_method.apply for block in blocks)
         checker = ordered_pair.OrderedInt8Check if ordered else pair.Int8Check
+        if driver is not None:
+            stack.enter_context(driver.synthetic_reference(agree))
+            checker = partial(fused_pair.FusedCheck, driver=driver)
         execute = (
             ordered_pair.ordered_pair_executor(blocks, hc, gdn)
             if ordered
@@ -356,8 +364,7 @@ def verify(hc, gdn, rank, ops, reduce, eager, agree, *, ordered=False):
         checks = sum(_step(check, hc, gdn, draw, *step) for step in _STEPS)
         stats = check.stats()
         stats["injection_checks"] = checks
-        expected = ORDERED_EXPECTED if ordered else EXPECTED
-        if stats != expected or bank.stats() != dict(
+        if not complete(stats, ordered, driver is not None) or bank.stats() != dict(
             route_checks=16, route_audits=16, route_rows=24, route_graphs=2
         ):
             raise RuntimeError(f"Incomplete two-block coverage: {stats}, {bank.stats()}")
@@ -393,3 +400,26 @@ ORDERED_EXPECTED = dict(
         for name in ("live_eager", "eager_repeat", "eager_ri", "ri_repeat", "live_ri")
     },
 )
+
+GDN_EXPECTED = dict(
+    ORDERED_EXPECTED,
+    gdn_descriptors=6,
+    gdn_live_segments=16,
+    gdn_live_rows=24,
+    gdn_eager_rows=48,
+    gdn_raw_checks=48,
+)
+GDN_ERRORS = ("gdn_max_abs_raw", "gdn_max_abs_prefix")
+
+
+def complete(stats, ordered, fused):
+    if not fused:
+        return stats == (ORDERED_EXPECTED if ordered else EXPECTED)
+    if not ordered or not isinstance(stats, dict):
+        return False
+    counts = stats.copy()
+    for key in GDN_ERRORS:
+        value = counts.pop(key, None)
+        if type(value) not in (float, int) or not 0 <= value <= fused_pair.MAX_ABS or not isfinite(value):
+            return False
+    return counts == GDN_EXPECTED

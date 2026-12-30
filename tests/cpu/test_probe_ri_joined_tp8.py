@@ -313,7 +313,7 @@ def test_private_sum_abi_stream_error_and_cleanup(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "fault,ordered",
     [(f, None) for f in (None, "domain", "sum", "expert", "votes", "destroy")]
-    + [(f, mode) for mode in (False, True) for f in (None, "pair-sums", "pair-votes")],
+    + [(f, mode) for mode in (False, True, "fused") for f in (None, "pair-sums", "pair-votes")],
 )
 def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, fault, ordered):
     # Run the unmodified worker orchestration, not the NPU operations themselves.
@@ -363,17 +363,23 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     monkeypatch.setattr(probe, "_check_joined", joined)
     args = NS(home=tmp_path, checkpoint="checkpoint", layer=3, int8_moe="moe", hc="hc")
     if ordered is not None:
-        args.check_pair, args.ordered_pair, args.layer, args.checkpoint = True, ordered, None, None
+        fused = ordered == "fused"
+        args.pair_gdn = "fused.so" if fused else None
+        args.check_pair, args.ordered_pair, args.layer, args.checkpoint = True, bool(ordered), None, None
+        monkeypatch.setattr(probe.pair_probe.fused_pair, "load", lambda gdn, path: (gdn, path))
         monkeypatch.setitem(sys.modules, "vllm_ascend.attention", NS(gdn_910a="gdn"))
         monkeypatch.setitem(sys.modules, "vllm_ascend.models.qwen4_exp", NS(hc_910a="hc"))
         monkeypatch.setattr(probe, "synthetic_shard", lambda tp, generator: ("second", 5))
 
-        def pair(hc, gdn, rank, ops, reduce, eager, agree, *, ordered):
+        def pair(hc, gdn, rank, ops, reduce, eager, agree, *, ordered, driver=None):
             assert (hc, gdn, rank, ordered) == ("hc", "gdn", 5, args.ordered_pair)
             assert ops[0][0] is None and ops[1][0] == "second"
-            for _ in range(56 - int(fault == "pair-votes")):
+            assert driver == (("gdn", "fused.so") if fused else None)
+            for _ in range((80 if fused else 56) - int(fault == "pair-votes")):
                 assert not agree([])
             reduce.calls += (80 if ordered else 16) - int(fault == "pair-sums")
+            if fused:
+                return dict(probe.pair_probe.GDN_EXPECTED, gdn_max_abs_raw=1e-7, gdn_max_abs_prefix=1e-6)
             return probe.pair_probe.ORDERED_EXPECTED if ordered else probe.pair_probe.EXPECTED
 
         monkeypatch.setattr(probe.pair_probe, "verify", pair)

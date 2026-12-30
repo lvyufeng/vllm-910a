@@ -248,14 +248,20 @@ def _worker(rank, directory, args):
                 other = experts.Int8Experts(*shard, args.int8_moe, device)
                 del shard
                 ordered = args.ordered_pair
+                extra = {}
+                if args.pair_gdn is not None:
+                    extra["driver"] = pair_probe.fused_pair.load(gdn_910a, args.pair_gdn)
                 result["pair"] = pair_probe.verify(
-                    hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered
+                    hc_910a, gdn_910a, rank, (op, other), reduce, _eager, agree, ordered=ordered, **extra
                 )
                 # Both modes vote seven times: four block checks, two replay
                 # votes (ordered: route recheck + comparison), then isolation.
                 # Ordered also runs two eager private references per step.
                 reference_sums = 8 * 2 * 4 if ordered else 0
-                if votes != 10 + 8 * 7 or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
+                # Fused recurrence adds two live pre-commit checks and one
+                # raw-vector vote after both replays.
+                pair_votes = 10 if args.pair_gdn is not None else 7
+                if votes != 10 + 8 * pair_votes or reduce.calls != 9 + 2 * 2 * 4 + reference_sums:
                     raise RuntimeError("Unexpected pair votes or Python HCCL submissions")
             _check_mappings(args.home)
     # Success is only visible after graph, communicator and c10d teardown.
@@ -263,17 +269,25 @@ def _worker(rank, directory, args):
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)
 
 
-def _collect(directory, layer, check_pair=False, ordered_pair=False):
-    if (ordered_pair and not check_pair) or (check_pair and layer is not None):
+def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False):
+    if (ordered_pair and not check_pair) or (check_pair and layer is not None) or (fused and not ordered_pair):
         raise ValueError("Pair checks require synthetic shards")
     expected = pair_probe.ORDERED_EXPECTED if ordered_pair else pair_probe.EXPECTED
     label = "synthetic_ordered_pair_per_rank" if ordered_pair else "synthetic_pair_per_rank"
+    maxima = {}
+    if fused:
+        label, expected = "synthetic_fused_gdn_pair_per_rank", pair_probe.GDN_EXPECTED
+        maxima = dict.fromkeys(pair_probe.GDN_ERRORS, 0.0)
     results = []
     for rank in range(TP):
         report = json.loads((directory / f"rank-{rank}.json").read_bytes())
         error = report.pop("max_abs")
-        if check_pair and report.pop("pair", None) != expected:
-            raise RuntimeError(f"Incomplete two-block report from rank {rank}")
+        if check_pair:
+            pair = report.pop("pair", None)
+            if not pair_probe.complete(pair, ordered_pair, fused):
+                raise RuntimeError(f"Incomplete two-block report from rank {rank}")
+            for key in maxima:
+                maxima[key] = max(maxima[key], pair[key])
         if (
             report != dict(rank=rank, layer=layer, graphs=2, checks=10, rows=15)
             or type(error) not in (float, int)
@@ -293,6 +307,7 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False):
         rows_per_rank=15,
         hc_max_abs=max(results),
         **({label: expected} if check_pair else {}),
+        **maxima,
     )
 
 
@@ -304,6 +319,7 @@ def main(argv=None):
     parser.add_argument(
         "--ordered-pair", action="store_true", help="With --check-pair, recompute projections and shared experts"
     )
+    parser.add_argument("--pair-gdn", type=Path, help="Trusted GDN RI library; requires --ordered-pair")
     source.add_argument("--model", type=Path, help="Trusted local snapshot with regular safetensors files")
     parser.add_argument("--layer", type=int, help="Target layer 0..39, only with --model (default 0)")
     parser.add_argument("--int8-moe", type=Path, required=True, help="Trusted local W8A8 expert library")
@@ -315,6 +331,8 @@ def main(argv=None):
         parser.error("--check-pair requires --synthetic")
     if args.ordered_pair and not args.check_pair:
         parser.error("--ordered-pair requires --check-pair and --synthetic")
+    if args.pair_gdn is not None and not args.ordered_pair:
+        parser.error("--pair-gdn requires --ordered-pair, --check-pair and --synthetic")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
         parser.error("Use one standalone process, not a distributed launcher")
     if os.getenv("ASCEND_RT_VISIBLE_DEVICES") != "0,1,2,3,4,5,6,7" or os.getenv("TASK_QUEUE_ENABLE") != "0":
@@ -327,6 +345,10 @@ def main(argv=None):
         args.int8_moe = args.int8_moe.resolve(strict=True)
         if not args.hc.is_file() or not args.int8_moe.is_file() or args.hc.samefile(args.int8_moe):
             raise ValueError("Expected two distinct native libraries")
+        if args.pair_gdn is not None:
+            args.pair_gdn = args.pair_gdn.resolve(strict=True)
+            if not args.pair_gdn.is_file() or any(args.pair_gdn.samefile(p) for p in (args.hc, args.int8_moe)):
+                raise ValueError("Expected a distinct GDN library")
         args.checkpoint = None
         if args.model is not None:
             args.layer = 0 if args.layer is None else args.layer
@@ -336,7 +358,7 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(prefix="joined-tp8-") as tmp:
         directory = Path(tmp)
         torch.multiprocessing.spawn(_worker, args=(directory, args), nprocs=TP, join=True)
-        summary = _collect(directory, args.layer, args.check_pair, args.ordered_pair)
+        summary = _collect(directory, args.layer, args.check_pair, args.ordered_pair, args.pair_gdn is not None)
     print("RI_JOINED_TP8_OK", json.dumps(summary, allow_nan=False), flush=True)
 
 

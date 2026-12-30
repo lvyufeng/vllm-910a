@@ -72,7 +72,7 @@ def _attention(gdn, layer, x, history, state, reduce):
     return reduce(F.linear(core, layer.out_proj.weight)), updates
 
 
-def _attention_core(gdn, layer, history, state, qkvz, ba, dtype):
+def _attention_core(gdn, layer, history, state, qkvz, ba, dtype, *, recurrence=None):
     n, heads = len(qkvz), len(state)
     qkv, z = qkvz.split((8192 // layer.tp_size, 4096 // layer.tp_size), dim=-1)
     b, a = layer._split_ba_for_tp(ba)
@@ -83,7 +83,8 @@ def _attention_core(gdn, layer, history, state, qkvz, ba, dtype):
     def save(i, s):
         columns.append(s.to(dtype=state.dtype, copy=True))
 
-    raw = gdn._ssm_eager(state.float().clone(), *inputs, store_prefix=save)
+    run = gdn._ssm_eager if recurrence is None else recurrence
+    raw = run(state.float().clone(), *inputs, store_prefix=save)
     core = gdn._gated_norm(layer.norm, raw, z.reshape_as(raw)).to(dtype).reshape(n, -1)
     return core, (window[1:], *columns)
 
