@@ -64,6 +64,7 @@ def copy_bundle(stage, runtime, cfg):
         "int8_head_910a",
         "ri_int8_910a",
         "probe_ri_int8_910a",
+        "probe_ri_joined_tp8_910a",
         "probe_int8_head",
         "int8_experts_910a",
         "probe_int8_moe",

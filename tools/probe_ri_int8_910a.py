@@ -77,6 +77,11 @@ def check_routes(op):
 
 def check_joined(op, hc_library):
     """Preflight the native task sequence, not HCCL or the distributed hooks."""
+    return _check_joined(op, hc_library, None, lambda t: t * 2, lambda v, *_: v.mul_(2), lambda errors: errors)
+
+
+def _check_joined(op, hc_library, rank, reduce, eager_sum, agree):
+    """Use the same controls for the single-shard probe and the separate TP8 probe."""
     if __package__:
         from . import probe_fused_hc_910a as hc_probe, ri_decode_910a as decode, ri_joined_bridge_910a as joined
     else:
@@ -97,10 +102,18 @@ def check_joined(op, hc_library):
 
         def run(graph, x, reference):
             n = len(x)
-            # Input cycling also restores the shared contribution and HC
-            # inputs on the final replay. No distributed state is involved.
-            case = hc_probe._to_device(hc_probe.make_case(n, seed=910 + len(samples[n]) % 4), op.device)
+            # The final replay restores all inputs. HC inputs are replicated;
+            # the synthetic shared contribution is different on each rank.
+            step = len(samples[n]) % 4
+            cpu = hc_probe.make_case(n, seed=910 + step)
+            case = hc_probe._to_device(cpu, op.device)
             shared, hidden, injection = case["block"], case["hidden"], case["injection"]
+            if rank is not None:
+                shared = hc_probe.make_case(n, seed=2000 + rank * 10 + step)["block"].to(op.device)
+            # Do not let the eager oracle silently share an offset/stride bug
+            # with the recording. Only the input under test uses the view.
+            start = cpu["lowrank"]
+            dense = cpu["merged"][:, start : start + 4].clone(memory_format=torch.contiguous_format).to(op.device)
             first = n not in regions
             if first:
                 receiver = SimpleNamespace(
@@ -108,22 +121,32 @@ def check_joined(op, hc_library):
                     config=SimpleNamespace(rms_norm_eps=1e-6),
                     hc_count=4,
                 )
-                region = joined.JoinedRegion(hc, lambda t: t * 2, receiver, shared, oracle=oracle, graph=graph)
+                region = joined.JoinedRegion(hc, reduce, receiver, shared, oracle=oracle, graph=graph)
             else:
                 region, receiver, replay = regions[n]
             region.stage(receiver, shared, hidden, injection)
             if first:
                 replay = stack.enter_context(decode._record(region))
                 regions[n] = region, receiver, replay
+
+            def vote(errors):
+                if dense.storage_offset() or not _bitwise_equal(region.inputs[2], dense):
+                    errors.append("injection")
+                if rank is not None:
+                    local, total = region.local.cpu(), region.outputs[0].cpu()
+                    if _bitwise_equal(local, total) or _bitwise_equal(local * 2, total):
+                        errors.append("degenerate TP sum")
+                return agree(errors)
+
             region.check_join(
                 replay,
                 lambda a, b, **kw: a + b,
-                lambda v, *_: v.mul_(2),
-                lambda errors: errors,
+                eager_sum,
+                vote,
                 shared,
                 reference,
                 hidden,
-                injection,
+                dense,
             )
             samples[n].append(
                 tuple(t.detach().to("cpu", copy=True) for t in (graph.out, region.local, *region.outputs))
@@ -145,8 +168,10 @@ def check_joined(op, hc_library):
             or reader.calls != 10
             or reader.checked != 10
             or reader.rows != 15
+            or reader.fallbacks
             or guard.calls != 10
             or guard.audits != 10
+            or guard.rows != 15
             or stats["verify_calls"] != 10
             or stats["fallbacks"]
         ):

@@ -20,16 +20,21 @@ def load_shard(model, layer, tp, rank):
         raise ValueError("expected a target layer and a valid TP4/8 rank")
     index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
     prefix = f"model.language_model.layers.{layer}.mlp.experts."
+    return _slice_shard(prefix, {k: model / index[prefix + k] for k in ("gate_up_proj", "down_proj")}, tp, rank)
+
+
+def _slice_shard(prefix, paths, tp, rank):
+    """Slice two resolved local files. The TP8 parent can pin paths before spawning."""
     i = 512 // tp
     lo, hi = rank * i, (rank + 1) * i
     key = prefix + "gate_up_proj"
-    with safe_open(model / index[key], framework="pt", device="cpu") as reader:
+    with safe_open(paths["gate_up_proj"], framework="pt", device="cpu") as reader:
         gu = reader.get_slice(key)
         if tuple(gu.get_shape()) != (256, 1024, 2048):
             raise ValueError("unexpected gate/up shape")
         w13 = torch.cat([gu[:, lo:hi], gu[:, lo + 512 : hi + 512]], 1).half()
     key = prefix + "down_proj"
-    with safe_open(model / index[key], framework="pt", device="cpu") as reader:
+    with safe_open(paths["down_proj"], framework="pt", device="cpu") as reader:
         down = reader.get_slice(key)
         if tuple(down.get_shape()) != (256, 2048, 512):
             raise ValueError("unexpected down shape")
