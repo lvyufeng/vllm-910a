@@ -26,18 +26,25 @@ _measure = partial(segment._measure, labels=_LABELS, start=40)
 
 
 class _Suffix:
-    def __init__(self, block, final, hc):
+    def __init__(self, block, final, hc, *, experts=_OrderedExperts):
         self.out = _Linear(block.self_attn.o_proj, 2048, 512)
         self.mix = _Mix(hc, block.mlp_hyper_connection)
-        self.experts = _OrderedExperts(block.mlp, 8)
+        self.experts = experts(block.mlp, 8)
         self.final = _Mix(hc, final, final=True)
 
-    def __call__(self, gated, residual, injection, reduce):
+    def __call__(self, gated, residual, injection, reduce, *, expert=None):
         attn = reduce(self.out(gated))
         hidden, x, inj = self.mix((residual, attn, injection))
-        mlp = self.experts(x, reduce)
+        extra = ()
+        if expert is None:
+            mlp = self.experts(x, reduce)
+        else:
+            shared, routed = self.experts.shared(x), expert(x)
+            local = shared + routed
+            mlp = reduce(local)
+            extra = shared, routed, local
         multi, sample, _ = self.final((hidden, mlp, inj))
-        return attn, hidden, x, inj, mlp, multi, sample
+        return attn, hidden, x, inj, mlp, multi, sample, *extra
 
 
 class _Region(_StreamBound):
@@ -65,6 +72,8 @@ class _Region(_StreamBound):
 
 
 class DraftCheck:
+    region_type = _Region
+
     def __init__(self, block, final, plan, reduce, context, agree, *, record=_record):
         self.block, self.final, self.plan = block, final, plan
         self.reduce, self.context, self.agree, self.record = reduce, context, agree, record
@@ -80,12 +89,15 @@ class DraftCheck:
         yield from segment._weights((self.block,))
         yield from self.final.parameters()
 
-    def install(self, stack):
-        hooks = (
+    def _hooks(self):
+        return (
             (self.block.self_attn.o_proj, "forward", self.project),
             (self.block.mlp_hyper_connection, "combine_and_mix", self.mix),
             (self.final, "combine_and_mix", self.finish),
         )
+
+    def install(self, stack):
+        hooks = self._hooks()
         if any(name in vars(owner) for owner, name, _ in hooks):
             raise ValueError("Draft suffix conflicts with an existing hook")
         stack.callback(self.close)
@@ -104,7 +116,7 @@ class DraftCheck:
         region, replay = self.graphs.get(n, (None, None))
         if n <= 2:
             if region is None:
-                region = _Region(self.plan, self.reduce, input_)
+                region = self.region_type(self.plan, self.reduce, input_)
             region.stage(0, input_)
         result = original(input_)
         if result[1] is not None or result[0].shape != (n, 2048):
@@ -141,15 +153,18 @@ class DraftCheck:
         if region is None:
             self.prefills += 1
             return result
-        if replay is None:
-            replay = self.stack.enter_context(self.record(region))
         live = [(attn, *boundary, mlp, multi, sample)]
-        checks = segment._check_private(region, replay, live, self.agree, measure=_measure)
+        replay, checks = self._check(region, replay, live)
         segment._accumulate(self.drift, checks)
         self.graphs[n] = region, replay
         self.calls += 1
         self.rows += n
         return result
+
+    def _check(self, region, replay, live):
+        if replay is None:
+            replay = self.stack.enter_context(self.record(region))
+        return replay, segment._check_private(region, replay, live, self.agree, measure=_measure)
 
     def stats(self):
         if self.pending is not None:
@@ -170,7 +185,7 @@ class DraftCheck:
         self.graphs.clear()
 
 
-def attach(stack, runner):
+def attach(stack, runner, *, live_int8=None):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.models.qwen4_exp import hc_910a
@@ -211,8 +226,19 @@ def attach(stack, runner):
         or getattr(out, "custom_op", None) is not None
     ):
         raise ValueError("Expected a TP8 QSA draft projection without PLE or SP")
-    segment._validate_mlp(block.mlp, 8)
-    plan = _Suffix(block, final, hc_910a)
-    op = DraftCheck(block, final, plan, *segment._domain(stack, tp))
+    if live_int8 is None:
+        segment._validate_mlp(block.mlp, 8)
+        plan = _Suffix(block, final, hc_910a)
+        checker = DraftCheck
+    else:
+        if __package__:
+            from .ri_draft_int8_910a import Int8DraftCheck, checked_hook, make_plan
+        else:
+            from ri_draft_int8_910a import Int8DraftCheck, checked_hook, make_plan
+        hook = checked_hook(block, live_int8)
+        segment._validate_mlp(block.mlp, 8, hook=hook)
+        plan = make_plan(block, final, hc_910a)
+        checker = partial(Int8DraftCheck, hook=hook)
+    op = checker(block, final, plan, *segment._domain(stack, tp))
     op.install(stack)
     return op

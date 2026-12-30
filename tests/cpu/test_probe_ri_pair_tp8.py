@@ -62,10 +62,10 @@ def _exercise_pair(monkeypatch, ordered, fault, make_driver=None, make_hc_driver
             for sample in region.samples:
                 assert not sample.products and len(sample.refs) == 18
                 cmd = sample.command
-                assert sample.oracle.params is not cmd.graph.op.params
-                assert sample.oracle.packed is cmd.graph.op.packed
+                assert sample.expert.oracle.params is not cmd.graph.op.params
+                assert sample.expert.oracle.packed is cmd.graph.op.packed
                 for name, buf in zip(("xz", "sx", "act", "az", "sa"), cmd.scratch, strict=True):
-                    tensors = (getattr(sample.oracle, name), getattr(cmd.graph.op, name), buf)
+                    tensors = (getattr(sample.expert.oracle, name), getattr(cmd.graph.op, name), buf)
                     assert len({t.data_ptr() for t in tensors}) == 3
         with _record(stream, region, fault) as replay:
             if driver is not None:

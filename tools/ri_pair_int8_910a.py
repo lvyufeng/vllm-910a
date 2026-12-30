@@ -18,26 +18,29 @@ else:
     import ri_segment_910a as segment
 
 
+def checked_reader(layer, hook, reader):
+    return (
+        isinstance(hook, int8._RoutedCall)
+        and hook.installed
+        and hook.layer is layer
+        and layer.quant_method.apply is hook
+        and hook.graph is reader
+        and reader.join is None
+        and not reader.closed
+        and reader.verify
+        and isinstance(reader.routes, int8.DeviceRoutes)
+        and not reader.routes.closed
+        and reader.op.width == 64
+    )
+
+
 def checked_hooks(blocks, live):
     hooks = live.hooks[4:6]
     if live.closed or len(live.hooks) != 40 or len(blocks) != 2 or hooks[0] is hooks[1]:
         raise ValueError("Expected a live TP8 target with separate layer 4/5 hooks")
     for i, (block, hook) in enumerate(zip(blocks, hooks, strict=True), 4):
         layer = block.mlp.experts.routed_experts
-        if (
-            not isinstance(hook, int8._RoutedCall)
-            or not hook.installed
-            or hook.layer is not layer
-            or layer.quant_method.apply is not hook
-            or hook.graph is not live.graphs[i]
-            or hook.graph.join is not None
-            or hook.graph.closed
-            or not hook.graph.verify
-            or not isinstance(hook.graph.routes, int8.DeviceRoutes)
-            or hook.graph.routes.closed
-            or hook.graph.op.width != 64
-            or block.linear_attn.tp_size != 8
-        ):
+        if not checked_reader(layer, hook, live.graphs[i]) or block.linear_attn.tp_size != 8:
             raise ValueError("The INT8 pair requires checked standalone TP8 device routes")
     if hooks[0].graph.op is hooks[1].graph.op or hooks[0].graph.routes is not hooks[1].graph.routes:
         raise ValueError("Expected distinct expert shards and one target route bank")
@@ -59,18 +62,15 @@ def _progress(hook):
     )
 
 
-class _Sample(cuts._Sample):
-    internal = (*cuts._INTERNAL, "routed")
+class CheckedExpert:
+    """Private W8A8 operands for one target or draft site and one row count."""
 
-    def __init__(self, block, x):
-        super().__init__(block, x)
-        # Make the contribution reference-only. _Sample._merge saves a clone
-        # in refs instead of copying the value into a recorded input.
-        self.rows = len(x)
+    def __init__(self, rows):
+        self.rows = rows
         self.command = None
         self.snapshots = 0
 
-    def snapshot(self, hook, before):
+    def stage_route(self, hook, before, mixed, routed):
         reader = hook.graph
         int8._check_stream(reader.op, reader.stream)
         n = self.rows
@@ -86,8 +86,8 @@ class _Sample(cuts._Sample):
             or reader.fallbacks
             or reader.routes.closed
             or advance != (1, 1, 1, 1, 1, n, n, n)
-            or not int8._bitwise_equal(graph.x, self.refs["mlp.input"])
-            or not int8._bitwise_equal(graph.out, self.refs["routed"])
+            or not int8._bitwise_equal(graph.x, mixed)
+            or not int8._bitwise_equal(graph.out, routed)
         ):
             raise RuntimeError("Missing checked expert contribution at this layer")
         if self.command is None:
@@ -114,11 +114,31 @@ class _Sample(cuts._Sample):
         self.snapshots += 1
 
     def routed(self, region, mixed):
-        # This copy must be part of the enclosing two-layer graph. The live
-        # activation from graph.x is used only in snapshot() as a reference.
+        # Only the enclosing recording computes this activation. The reader's
+        # graph.x is used only to establish provenance during staging.
         cmd = self.command
         cmd.x.copy_(mixed)
         return cmd.submit(region)
+
+
+class _Sample(cuts._Sample):
+    internal = (*cuts._INTERNAL, "routed")
+    expert_type = CheckedExpert
+
+    def __init__(self, block, x):
+        super().__init__(block, x)
+        self.rows = len(x)
+        self.expert = self.expert_type(self.rows)
+
+    @property
+    def command(self):
+        return self.expert.command
+
+    def snapshot(self, hook, before):
+        self.expert.stage_route(hook, before, self.refs["mlp.input"], self.refs["routed"])
+
+    def routed(self, region, mixed):
+        return self.expert.routed(region, mixed)
 
 
 class _Pair(cuts._CutPair):
@@ -160,6 +180,6 @@ class Int8Check(cuts.CutCheck):
 
     def stats(self):
         result = super().stats()
-        result["route_snapshots"] = sum(s.snapshots for r, _ in self.graphs.values() for s in r.samples)
+        result["route_snapshots"] = sum(s.expert.snapshots for r, _ in self.graphs.values() for s in r.samples)
         result["routed_checks"] = sum(r.checked * len(r.samples) for r, _ in self.graphs.values())
         return result

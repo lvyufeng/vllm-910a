@@ -675,7 +675,9 @@ def _main(cleanup):
             previous = counts
         if fast_options:
             replies = engine.collective_rpc("fast_stats_910a")
-            previous_fast = fast.validate_reports(replies, args.tp_size, fast_options, args.check_fast, previous_fast)
+            previous_fast = fast.validate_reports(
+                replies, args.tp_size, fast_options, args.check_fast, previous_fast, prompt_rows=len(prompt)
+            )
             print("FAST_STATS", json.dumps(previous_fast, allow_nan=False), flush=True)
         if args.trace and iteration == 0:
             engine.collective_rpc("finish_qwen4_trace", args=(str(args.trace), prompt, tokens))

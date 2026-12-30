@@ -124,7 +124,9 @@ class _Merge:
     def _needs_final_output_reduction(self):
         return True
 
-    def _maybe_fused_muls_add(self, shared, routed):
+    def _maybe_fused_muls_add(self, shared, routed, *, defer_add_input=None):
+        if defer_add_input is not None:
+            raise ValueError("Synthetic TP8 requires a local add before reduction")
         return shared + routed
 
 

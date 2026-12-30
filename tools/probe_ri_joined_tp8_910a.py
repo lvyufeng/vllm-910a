@@ -23,6 +23,7 @@ from safetensors import SafetensorError, safe_open
 if __package__:
     from . import bench_ri_joined_910a as bench
     from . import check_environment, probe_int8_moe as experts, ri_decode_910a as decode
+    from . import probe_ri_draft_tp8_910a as draft_probe
     from . import probe_ri_pair_tp8_910a as pair_probe
     from .probe_fused_moe_910a import synthetic_shard
     from .probe_ri_int8_910a import _check_joined
@@ -30,6 +31,7 @@ else:
     import bench_ri_joined_910a as bench
     import check_environment
     import probe_int8_moe as experts
+    import probe_ri_draft_tp8_910a as draft_probe
     import probe_ri_pair_tp8_910a as pair_probe
     import ri_decode_910a as decode
     from probe_fused_moe_910a import synthetic_shard
@@ -246,6 +248,14 @@ def _worker(rank, directory, args):
             # Python reduction during a timed replay.
             if votes != 10 + (bench.EXTRA_VOTES if timed else 0) or reduce.calls != (13 if timed else 9):
                 raise RuntimeError("Incomplete TP8 joined graph checks")
+            if getattr(args, "check_draft_int8", False):
+                from vllm_ascend.models.qwen4_exp import hc_910a
+
+                result["draft"] = draft_probe.verify(hc_910a, rank, op, reduce, _eager, agree)
+                # One prompt vote, then per decode: staging, two route checks,
+                # comparison, final audit, isolation. Two sums per evaluation.
+                if votes != 10 + 1 + 6 * 6 or reduce.calls != 9 + 2 * 2 * 2 + 6 * 2 * 2:
+                    raise RuntimeError("Unexpected draft votes or Python HCCL submissions")
             if getattr(args, "check_pair", False):
                 from vllm_ascend.attention import gdn_910a
                 from vllm_ascend.models.qwen4_exp import hc_910a
@@ -280,7 +290,11 @@ def _worker(rank, directory, args):
         json.dump(dict(rank=rank, layer=args.layer, **result), file, allow_nan=False)
 
 
-def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False, *, combined=False, timed=False):
+def _collect(
+    directory, layer, check_pair=False, ordered_pair=False, fused=False, *, combined=False, timed=False, draft=False
+):
+    if draft and (check_pair or timed or layer is not None):
+        raise ValueError("Draft check requires isolated synthetic shards")
     if check_pair and timed:
         raise ValueError("Do not time a two-block check")
     if combined and not fused:
@@ -302,6 +316,8 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
         error = report.pop("max_abs")
         if timed:
             timings.append(report.pop("timings", None))
+        if draft and report.pop("draft", None) != draft_probe.EXPECTED:
+            raise RuntimeError(f"Incomplete synthetic draft report from rank {rank}")
         if check_pair:
             pair = report.pop("pair", None)
             if not pair_probe.complete(pair, ordered_pair, fused, combined):
@@ -327,6 +343,7 @@ def _collect(directory, layer, check_pair=False, ordered_pair=False, fused=False
         rows_per_rank=15,
         hc_max_abs=max(results),
         **({"fragment_timing": bench.summarize(timings)} if timed else {}),
+        **({"synthetic_draft_int8_per_rank": draft_probe.EXPECTED} if draft else {}),
         **({label: expected} if check_pair else {}),
         **maxima,
     )
@@ -338,6 +355,7 @@ def main(argv=None):
     source.add_argument("--synthetic", action="store_true", help="Generate independent TP8 expert shards")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-pair", action="store_true", help="Also check two synthetic GDN/W8A8 blocks")
+    mode.add_argument("--check-draft-int8", action="store_true", help="Also check a synthetic W8A8 draft suffix")
     mode.add_argument("--time-joined", action="store_true", help="Time checked split vs joined fixed-input replays")
     parser.add_argument(
         "--ordered-pair", action="store_true", help="With --check-pair, recompute projections and shared experts"
@@ -355,6 +373,8 @@ def main(argv=None):
         parser.error("--layer requires --model")
     if args.check_pair and not args.synthetic:
         parser.error("--check-pair requires --synthetic")
+    if args.check_draft_int8 and not args.synthetic:
+        parser.error("--check-draft-int8 requires --synthetic")
     if args.ordered_pair and not args.check_pair:
         parser.error("--ordered-pair requires --check-pair and --synthetic")
     if args.pair_gdn is not None and not args.ordered_pair:
@@ -394,6 +414,7 @@ def main(argv=None):
             args.pair_gdn is not None,
             combined=args.pair_hc,
             timed=args.time_joined,
+            draft=args.check_draft_int8,
         )
     print("RI_JOINED_TP8_OK", json.dumps(summary, allow_nan=False), flush=True)
 

@@ -430,6 +430,40 @@ ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 
 
 上游验证 13 个草稿，接受 9 个、拒绝 4 个。两次英文输出分别为 `11751 13 561 6511 314 17163 369 23327`、`11751 13 561 6511 314 9564 369 19241`，中文为 `98116 3709 97155 101857 97035 96718 96328 102357`。这些是上游结果，不能用来评价候选草稿的接受率或速度。该对照不替换模型计算。
 
+### 草稿后半段与已核验的 W8A8 路由
+
+**仅有 CPU 验证，尚无该模式的 910A 结果。** `--check-draft-int8` 是独立的诊断开关，不是上一节的 FP16 检查，也不是性能选项。[草稿检查](../../tools/ri_draft_int8_910a.py)只读门控后的 QSA 分片、HC 残差与注入，以及本步草稿路由器已核验的 Top-K 编号和半精度权重。不重新选路，不把实际专家结果当成图输入。图内重算投影、两次 TP 求和、两处 HC、共享专家和 W8A8 路由专家。除上一节的七处外，还对照共享分片、路由分片和归约前的本地和，共十处。两次私有即时计算使用与录图不同的专家工作区。各卡在首次录制和每次回放前检查路由快照，任一卡拒绝则不进入下一次私有回放。
+
+**本机复核（可选）。** 在源码根目录使用带 Gloo 的 CPU PyTorch、pytest 和项目测试依赖，系统需有 `lo` 回环接口，且内存足够同时启动八个 Python 进程。该项不在默认测试集合中。
+
+```bash
+OMP_NUM_THREADS=1 python -m pytest -q tests/cpu/check_ri_draft_gloo.py
+```
+
+[双通信组测试](../../tests/cpu/check_ri_draft_gloo.py)使用两组本机 Gloo 求和，W8A8 发射与回放由 CPU 模拟。正常用例逐步比对八个进程的七个复制结果，确认门控输入和本地和是不同分片。故障用例只改写 5 号分片首次回放后的私有路由，八进程都须在第二次回放前停止、释放录图并完成屏障。它不验证原生 ABI、ACL 或 HCCL。
+
+**无模型八卡预检（待执行）。** 先按[双层定序对照](#双层定序投影与真八位专家对照)准备独占的八卡环境和可信本地库；不需要模型、输出头库或 GDN 库。不与双层、计时或真实分片模式并用。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 timeout -k 15s 750s ./run.sh -m probe_ri_joined_tp8_910a \
+    --int8-moe "$PWD/build/int8_moe/lib910a_moe.so" --hc "$PWD/build/fused_hc/lib910a_hc.so" \
+    --synthetic --check-draft-int8
+```
+
+单片段预检通过后才运行[合成草稿检查](../../tools/probe_ri_draft_tp8_910a.py)。`--hc` 用于前置片段，草稿部分用普通 HC。合成参考在主机按行计算投影，私有图用转置后的定序投影。3 行提示只走参考路径，之后按 `2,1,2,1,2,1` 切换形状，每次回放前覆盖原读者缓冲。成功时 `synthetic_draft_int8_per_rank` 应为每卡 2 张后半图、6 步 9 行、6 份路由快照、12 次私有即时专家调用、12 次回放和 12 次注入检查。合成输入的五组差异均须为零。此处不执行模型提议、接受或回滚。
+
+**真实权重验证（待执行）。** 只有在授权模型可用、[单卡设备路由检查](#真八位专家的设备路由检查)与上面的八卡预检均通过后，才另起进程执行。沿用 `mtp` 数组，TP8、k=1、单请求、完整 3–16 行提示。先不加 `--check-draft-int8` 取得相同 W8A8 基线，再执行下列对照。不与其他加速、跟踪或目标双层检查混用。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+./run.sh tools/probe.py "${mtp[@]}" --interleave-ids 96328 102357 96878 --repeat 2 \
+    --ri-int8 "$PWD/build/int8_moe/lib910a_moe.so" "$PWD/build/int8_head/lib910a_head.so" \
+    --ri-device-routes --check-fast --check-draft-int8
+```
+
+按 `FAST_STATS` 的 `draft_int8` 核对：每个请求 `prefills` 增加 1，`prefill_rows` 增量等于实际提示长度；每个草稿解码步 `calls` 和 `route_snapshots` 各增 1，`eager_experts` 和 `replays` 各增 2。两种行数按需各录一张图。`ri_int8_mtp_routes` 的 `draft_calls` 和 `draft_rows` 应分别等于上述解码步数、行数加上提示部分，不能从目标步数推算。`eager_repeat`、`eager_ri`、`ri_repeat` 必须逐字节一致；`live_eager` 和 `live_ri` 的差异统计必须相同，**允许非零**。移除 `--check-draft-int8` 并重启只关闭额外对照，`--ri-int8` 仍会改变生成路径。移除全部实验开关并重启才回到默认路径。私有图不向上游提供提议，即使检查通过也不代表与 FP16 等价，不能用诊断耗时或上游接受率估算候选图性能。
+
 ### 分页递推与输出归约连续图
 
 双层定序对照没有通过原层等价检查，因此这里保留上游 QKVZ、B/A 输入投影，每步只执行一次。只把**同一层**输入投影之后的运算录在一起。上游仍负责提供槽号、决定从哪一列恢复，并在自定义算子的边界等待和保存缓存。只有本次门控输出的对应视图能取走本层归约结果，不能重复消费。QSA 和草稿的投影仍走原路径。

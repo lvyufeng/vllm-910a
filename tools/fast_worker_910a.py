@@ -69,6 +69,11 @@ def add_options(parser):
         help="Check private TP8 k=1 replay from gated draft QSA rows to both predictor outputs",
     )
     group.add_argument(
+        "--check-draft-int8",
+        action="store_true",
+        help="Check the TP8 k=1 W8A8 draft suffix using verified draft routes without replacing its outputs",
+    )
+    group.add_argument(
         "--check-prefill-shapes", action="store_true", help="Measure original and padded prompt projection drift"
     )
     group.add_argument(
@@ -162,6 +167,7 @@ def configuration(args):
         or args.check_ordered_pair_int8
         or args.check_ordered_segment
         or args.check_draft_suffix
+        or args.check_draft_int8
         or args.observe_segment
         or args.check_prefill_shapes
         or args.ri_prompt
@@ -278,6 +284,18 @@ def configuration(args):
         ):
             raise ValueError("Use --check-draft-suffix alone with --check-fast, TP8 MTP and 3..16 unchunked rows")
         options["draft_suffix"] = True
+    if args.check_draft_int8:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            set(options) != {"ri_int8_mtp_routes"}
+            or not args.check_fast
+            or not all(3 <= len(p) <= args.max_num_batched_tokens <= 16 for p in prompts)
+        ):
+            raise ValueError(
+                "Use --check-draft-int8 only with TP8 MTP, --ri-int8, --ri-device-routes, --check-fast "
+                "and 3..16 unchunked rows"
+            )
+        options["draft_int8"] = "ri_int8_mtp_routes"
     if args.observe_segment or args.check_prefill_shapes:
         if options or args.check_fast or args.tp_size not in (4, 8):
             raise ValueError("Read-only drift observations cannot qualify or replace computation")
@@ -332,9 +350,9 @@ def _valid_observation(name, stats, baseline, last):
     drift, calls = stats.get("drift", {}), stats["calls"]
     if not drift or not all(math.isfinite(d["max_abs"]) and d["max_abs"] >= 0 for d in drift.values()):
         return False
-    if name in ("segment_drift", "ordered_segment", "draft_suffix", "ordered_pair_int8"):
+    if name in ("segment_drift", "ordered_segment", "draft_suffix", "draft_int8", "ordered_pair_int8"):
         ordered = name != "segment_drift"
-        if name == "draft_suffix":
+        if name in ("draft_suffix", "draft_int8"):
             if stats["graphs"] != 1 + int(calls < stats["rows"] < 2 * calls):
                 return False
         elif not (0 <= stats["second_column"] <= calls and 0 <= stats["remaps"] < calls):
@@ -470,7 +488,30 @@ def _joined_coverage(stats, report, draft):
     )
 
 
-def validate_reports(replies, tp, options, verify, previous=None):
+def _draft_int8_coverage(stats, prior, report, prompt_rows):
+    # Each request contributes one full prompt and an independent number of
+    # draft decode calls. Never infer these counts from target progress.
+    fields = ("prefills", "prefill_rows", "rows", "graphs", "route_snapshots", "replays", "eager_experts")
+    if any(type(stats.get(k)) is not int for k in fields):
+        return False
+    experts = report["ri_int8_mtp_routes"]
+    calls = stats["calls"]
+    added = calls - prior.get("calls", 0)
+    return (
+        stats["prefills"] - prior.get("prefills", 0) == 1
+        and type(prompt_rows) is int
+        and 3 <= prompt_rows <= 16
+        and stats["prefill_rows"] - prior.get("prefill_rows", 0) == prompt_rows
+        and added <= stats["rows"] - prior.get("rows", 0) <= 2 * added
+        and stats["route_snapshots"] == calls
+        and stats["eager_experts"] == stats["replays"] == 2 * calls
+        and experts.get("draft_calls") == calls + stats["prefills"]
+        and experts.get("draft_rows") == stats["rows"] + stats["prefill_rows"]
+        and stats["graphs"] < experts.get("draft_graphs", 0) <= stats["graphs"] + stats["prefills"]
+    )
+
+
+def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows=None):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
         raise RuntimeError("Incomplete acceleration reports from TP workers")
@@ -521,6 +562,15 @@ def validate_reports(replies, tp, options, verify, previous=None):
                 verify or not _valid_observation(name, stats, reports[0][name], last)
             ):
                 raise RuntimeError(f"Incomplete {name} observation on rank {rank}: {stats}")
+            if name == "draft_int8" and (
+                not verify
+                or tp != 8
+                or options[name] != "ri_int8_mtp_routes"
+                or set(report) != {name, "ri_int8_mtp_routes"}
+                or not _draft_int8_coverage(stats, previous[rank][name] if previous else {}, report, prompt_rows)
+                or not _valid_observation(name, stats, reports[0][name], last)
+            ):
+                raise RuntimeError(f"Incomplete INT8 draft suffix coverage on rank {rank}: {stats}")
             if name in ("ordered_segment", "draft_suffix") and (
                 not verify
                 or (name == "draft_suffix" and tp != 8)
@@ -686,6 +736,12 @@ class FastWorker:
             len(options) != 1 or not verify
         ):
             raise ValueError("The segment check must run alone with verification enabled")
+        if "draft_int8" in options and (
+            not verify
+            or options["draft_int8"] != "ri_int8_mtp_routes"
+            or set(options) != {"draft_int8", "ri_int8_mtp_routes"}
+        ):
+            raise ValueError("The INT8 draft suffix requires only verified MTP device routes")
         for name in _INT8_PAIRS & options.keys():
             if (
                 not verify
@@ -706,7 +762,8 @@ class FastWorker:
         with ExitStack() as stack:
             # Destroy dependent recordings before closing their INT8 readers,
             # regardless of the order of options received over RPC.
-            for name in sorted(options, key=lambda key: key == "ri_joined_bridge" or key in _INT8_PAIRS):
+            dependents = {"ri_joined_bridge", "draft_int8", *_INT8_PAIRS}
+            for name in sorted(options, key=lambda key: key in dependents):
                 path = options[name]
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
@@ -727,10 +784,11 @@ class FastWorker:
                         ordered=name == "ordered_segment",
                         cuts=name == "pair_cuts",
                     )
-                elif name == "draft_suffix":
+                elif name in ("draft_suffix", "draft_int8"):
                     from ri_draft_910a import attach
 
-                    ops[name] = attach(stack, self.model_runner)
+                    kwargs = {"live_int8": ops[path].draft} if name == "draft_int8" else {}
+                    ops[name] = attach(stack, self.model_runner, **kwargs)
                 elif name == "prefill_shapes":
                     from ri_prefill_910a import attach
 

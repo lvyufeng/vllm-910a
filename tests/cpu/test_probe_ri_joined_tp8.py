@@ -314,6 +314,7 @@ def test_private_sum_abi_stream_error_and_cleanup(tmp_path, monkeypatch):
     "fault,ordered",
     [(f, None) for f in (None, "domain", "sum", "expert", "votes", "destroy")]
     + [(f, "timed") for f in (None, "timing-sums", "timing-votes", "destroy")]
+    + [(f, "draft") for f in (None, "draft-sums", "draft-votes", "destroy")]
     + [(f, mode) for mode in (False, True, "fused", "combined") for f in (None, "pair-sums", "pair-votes")],
 )
 def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, fault, ordered):
@@ -371,8 +372,21 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
     monkeypatch.setattr(probe, "_check_joined", joined)
     args = NS(home=tmp_path, checkpoint="checkpoint", layer=3, int8_moe="moe", hc="hc")
     args.time_joined = ordered == "timed"
+    args.check_draft_int8 = ordered == "draft"
     if args.time_joined:
         monkeypatch.setattr(probe.bench, "Comparison", lambda device, agree: NS(agree=agree))
+    elif args.check_draft_int8:
+        args.layer, args.checkpoint = None, None
+        monkeypatch.setitem(sys.modules, "vllm_ascend.models.qwen4_exp", NS(hc_910a="hc"))
+
+        def draft(hc, rank, op, reduce, eager, agree):
+            assert (hc, rank, op[0]) == ("hc", 5, None)
+            for _ in range(37 - int(fault == "draft-votes")):
+                assert not agree([])
+            reduce.calls += 32 - int(fault == "draft-sums")
+            return probe.draft_probe.EXPECTED
+
+        monkeypatch.setattr(probe.draft_probe, "verify", draft)
     elif ordered is not None:
         fused = ordered in ("fused", "combined")
         args.pair_hc = ordered == "combined"
@@ -407,6 +421,8 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
         "pair-sums": "Unexpected pair",
         "timing-sums": "Incomplete",
         "timing-votes": "Incomplete",
+        "draft-votes": "Unexpected draft",
+        "draft-sums": "Unexpected draft",
     }
     with pytest.raises(RuntimeError, match=pattern.get(fault, fault)) if fault else nullcontext():
         probe._worker(5, tmp_path, args)
@@ -421,6 +437,8 @@ def test_worker_releases_communicators_before_reporting(tmp_path, monkeypatch, f
         assert result["rank"] == 5
         if args.time_joined:
             assert result["timings"] == [[1, 1, 0, "split", 3200000]]
+        elif args.check_draft_int8:
+            assert result["draft"] == probe.draft_probe.EXPECTED
         elif ordered is not None:
             assert result["pair"]["frozen"] == (0 if ordered else 112)
 

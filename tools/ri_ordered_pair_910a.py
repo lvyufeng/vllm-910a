@@ -53,18 +53,14 @@ def ordered_pair_executor(blocks, hc, gdn):
     return execute
 
 
-class _Sample(pair._Sample):
-    internal = (*pair._Sample.internal, *_RECOMPUTED)
-
-    def __init__(self, block, x):
-        super().__init__(block, x)
-        if self.products:
-            raise RuntimeError("Ordered pair must not consume live products")
+class OrderedExpert(pair.CheckedExpert):
+    def __init__(self, rows):
+        super().__init__(rows)
         self.oracle = None
         self.eager_calls = 0
 
-    def snapshot(self, hook, before):
-        super().snapshot(hook, before)
+    def stage_route(self, hook, before, mixed, routed):
+        super().stage_route(hook, before, mixed, routed)
         cmd = self.command
         if self.oracle is None:
             # Use moe_run with separate scratch, not moe_record or the live
@@ -86,6 +82,19 @@ class _Sample(pair._Sample):
         out = self.oracle(x, self.weights, self.ids)
         self.eager_calls += 1
         return out
+
+
+class _Sample(pair._Sample):
+    internal = (*pair._Sample.internal, *_RECOMPUTED)
+    expert_type = OrderedExpert
+
+    def __init__(self, block, x):
+        super().__init__(block, x)
+        if self.products:
+            raise RuntimeError("Ordered pair must not consume live products")
+
+    def eager(self, x):
+        return self.expert.eager(x)
 
 
 class _Pair(pair._Pair):
@@ -116,7 +125,7 @@ class OrderedInt8Check(pair.Int8Check):
             errors = []
             for sample in region.samples:
                 try:
-                    sample.validate()
+                    sample.expert.validate()
                 except (RuntimeError, ValueError) as exc:
                     errors.append(str(exc))
             failed = self.agree(errors)
@@ -138,5 +147,5 @@ class OrderedInt8Check(pair.Int8Check):
 
     def stats(self):
         stats = super().stats()
-        stats["eager_experts"] = sum(s.eager_calls for r, _ in self.graphs.values() for s in r.samples)
+        stats["eager_experts"] = sum(s.expert.eager_calls for r, _ in self.graphs.values() for s in r.samples)
         return stats
