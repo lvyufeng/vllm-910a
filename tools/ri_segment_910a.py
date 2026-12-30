@@ -453,7 +453,9 @@ def _domain(stack, tp):
     return reduce, context, agree
 
 
-def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8=None, fused_pair=None):
+def attach(
+    stack, runner, *, observe=False, ordered=False, cuts=False, live_int8=None, fused_pair=None, domain=None
+):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.attention import gdn_910a as gdn
@@ -489,7 +491,7 @@ def attach(stack, runner, *, observe=False, ordered=False, cuts=False, live_int8
         raise ValueError("Native pair requires an ordered check with verified TP8 routes")
     if cuts and (observe or ordered):
         raise ValueError("Live projection inputs are exclusive to the cut comparison")
-    reduce, context, agree = _domain(stack, tp)
+    reduce, context, agree = _domain(stack, tp) if domain is None else domain
     checker = SegmentCheck
     execute = partial(_block, gdn, moe)
     if cuts:

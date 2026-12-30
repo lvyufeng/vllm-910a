@@ -185,7 +185,7 @@ class DraftCheck:
         self.graphs.clear()
 
 
-def attach(stack, runner, *, live_int8=None):
+def attach(stack, runner, *, live_int8=None, domain=None):
     from vllm.distributed import get_pp_group, get_tp_group
     from vllm_ascend.ascend_config import get_ascend_config
     from vllm_ascend.models.qwen4_exp import hc_910a
@@ -239,6 +239,8 @@ def attach(stack, runner, *, live_int8=None):
         segment._validate_mlp(block.mlp, 8, hook=hook)
         plan = make_plan(block, final, hc_910a)
         checker = partial(Int8DraftCheck, hook=hook)
-    op = checker(block, final, plan, *segment._domain(stack, tp))
+    if domain is None:
+        domain = segment._domain(stack, tp)
+    op = checker(block, final, plan, *domain)
     op.install(stack)
     return op

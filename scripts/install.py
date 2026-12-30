@@ -41,6 +41,7 @@ def copy_bundle(stage, runtime, cfg):
         "ri_order_910a",
         "ri_draft_910a",
         "ri_draft_int8_910a",
+        "ri_mtp_handoff_910a",
         "ri_bridge_910a",
         "ri_fused_bridge_910a",
         "ri_joined_bridge_910a",

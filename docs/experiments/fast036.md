@@ -66,6 +66,7 @@ fast=(--ri-gdn --fused-hc "$hc" --fused-moe "$moe")
 | [专家归约与下一层残差](../../tools/ri_bridge_910a.py) `--ri-bridge` | 接管本层专家的最终 TP 求和、下一处 HC 残差合并和分组归一化。跳过进入 PLE 的边界，与其他 HC 开关互斥 | 对照原通信与原 HC，逐字节核对三个输出。所有分片同意后才原地写回求和结果 |
 | [融合跨层图](../../tools/ri_fused_bridge_910a.py) `--ri-fused-bridge DSO` | 同一边界内改用录制的 HC 原生核。提示和其他 HC 运算仍使用同步融合核，与其他 HC 开关互斥 | 求和逐字节对照上游通信，两个 HC 输出逐字节对照同步融合核。同步核另与原 FP16 路径按原有容差比较 |
 | [专家与跨层合并图](#专家与跨层合并图候选) `--ri-join-experts` | TP8 单流，在融合跨层图前加入真八位路由专家及本地相加。需同时启用设备路由检查 | 八卡合成片段已通过独立对照；真实权重下的上游交接仍待核验。必须开 `--check-fast` |
+| [目标与草稿交接核对](#目标与草稿交接核对) `--check-mtp-handoff GDN_DSO HC_DSO` | TP8 单请求 k=1，同步检查两张私有图和上游反馈、提议、拒绝回滚。仅配合 `--ri-int8`、`--ri-device-routes` 和 `--check-fast` | 仅作诊断，未在 910A 验证。两张图均不提供生成结果 |
 
 解码时 `--ri-gdn`、`--ri-pages`、`--ri-gdn-tail`、`--ri-fused-gdn-tail`、`--fused-gdn` 最多选一项。`--ri-gdn` 仅使用私有缓冲，三个分页选项记录的是整池基址和步幅，不是某个请求的页指针。图外按上游元数据校验槽号和恢复位置；图内用本次槽号选择首列或第二列 SSM，卷积从首列宽窗口的对应偏移恢复。双行验证会写入两列，由后续接受数决定从哪一列继续；单行尾步保留未写的第二列和卷积末行。页池重绑后拒绝沿用旧图。以上模式不支持与 PD、单独的即时 INT8 开关或跟踪扩展混用。移除开关并重启该离线进程即可回到原路径。
 
@@ -525,6 +526,31 @@ export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4
 ```
 
 按 `FAST_STATS` 的 `draft_int8` 核对：每个请求 `prefills` 增加 1，`prefill_rows` 增量等于实际提示长度；每个草稿解码步 `calls` 和 `route_snapshots` 各增 1，`eager_experts` 和 `replays` 各增 2。两种行数按需各录一张图。`ri_int8_mtp_routes` 的 `draft_calls` 和 `draft_rows` 应分别等于上述解码步数、行数加上提示部分，不能从目标步数推算。`eager_repeat`、`eager_ri`、`ri_repeat` 必须逐字节一致；`live_eager` 和 `live_ri` 的差异统计必须相同，**允许非零**。移除 `--check-draft-int8` 并重启只关闭额外对照，`--ri-int8` 仍会改变生成路径。移除全部实验开关并重启才回到默认路径。私有图不向上游提供提议，即使检查通过也不代表与 FP16 等价，不能用诊断耗时或上游接受率估算候选图性能。
+
+### 目标与草稿交接核对
+
+**只在 CPU 上验证过，未使用真实权重。** [联合检查](../../tools/ri_mtp_handoff_910a.py)在同一次生成中对照[目标第 4、5 层](#在目标第-45-层对照原生双层图)和[草稿后半段](#草稿后半段与已核验的-w8a8-路由)。两者分别持有私有通信域、录图和路由缓冲。实际传给草稿的是目标末层的多流输出，**不是**第 5 层的私有结果。原模型仍负责前向、缓存写入和提议，原采样器和调度器决定接受、拒绝和停止。
+
+先在独占八卡上用同一份授权快照分别通过上述两项独立检查。沿用[八卡投机短请求](#八卡投机短请求)的 `mtp` 数组和前文编译的四个可信本地库；每次提示完整输入 3–16 行，输出 2–16 个词元。独立进程依次运行以下两条命令，第一条仅作 W8A8 基线。不要叠加独立检查开关、固定网格预填充、跟踪、PD 或其他加速选项。
+
+```bash
+export TASK_QUEUE_ENABLE=0 OMP_NUM_THREADS=1 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=120
+joint_args=("${mtp[@]}" --interleave-ids 96328 102357 96878 --repeat 2
+            --ri-int8 "$PWD/build/int8_moe/lib910a_moe.so" "$PWD/build/int8_head/lib910a_head.so"
+            --ri-device-routes --check-fast)
+./run.sh tools/probe.py "${joint_args[@]}" || exit 1
+./run.sh tools/probe.py "${joint_args[@]}" --check-mtp-handoff \
+    "${gdn_out:?}/lib910a_gdn.so" "$PWD/build/fused_hc/lib910a_hc.so"
+```
+
+查看每卡 `FAST_STATS` 的 `mtp_handoff`。`native_pair_int8` 和 `draft_int8` 分别沿用各自的累计判据，允许相对上游有差异。`request` 从 1 起递增；`schedule` 每步是 `[实际行数, 拒绝数, 是否生成下一提议]`，`coverage` 只统计本次请求。三处容易误读：
+
+- 先逐字节核对目标末端 HC 的 2048 宽采样输入和 8192 宽草稿反馈，再核对草稿有效前缀的词元移位、位置与词表选行。双行拒绝时仍有两行计算，但仅首行有效，不能把未覆盖的尾行当成提议。
+- 不生成新提议时，锁定版仍运行草稿前向来更新缓存，故 `draft_heads` 可以小于 `steps`。若下步验证草稿，其第二个输入必须是上步提议。`second_column` 只统计有后续执行步的第二列恢复，不能直接用接受数代替。
+- `trimmed_tokens` 统计末步被长度限制裁掉的奖励词元，`extra_worker_steps` 统计异步超前执行。两者都要检查状态；计算调度器接受和拒绝数时排除超前步。对照可见输出与 `MTP_STATS`，不能用这些同步检查的耗时估算吞吐。
+
+运行 `OMP_NUM_THREADS=1 python -m pytest -q tests/cpu/check_ri_mtp_handoff_gloo.py` 可在 CPU 上用三组 Gloo 求和复核两次请求和单分片异常。测试使用模拟设备发射和可控词表分数，不验证 ACL、HCCL 或整模数值。去掉 `--check-mtp-handoff` 和两个库参数、重启进程即恢复 W8A8 基线；恢复默认路径还需移除其他实验开关。
 
 ### 分页递推与输出归约连续图
 

@@ -72,6 +72,12 @@ def add_options(parser):
         help="Check private native GDN, HC and W8A8 on target layers 4/5 with verified TP8 device routes",
     )
     group.add_argument(
+        "--check-mtp-handoff",
+        nargs=2,
+        metavar=("GDN_DSO", "HC_DSO"),
+        help="Check both private TP8 W8A8 graphs and the upstream k=1 feedback, proposal and rollback",
+    )
+    group.add_argument(
         "--observe-segment", action="store_true", help="Measure two-block drift without substituting any result"
     )
     group.add_argument(
@@ -207,6 +213,7 @@ def configuration(args):
         or args.check_pair_int8
         or args.check_ordered_pair_int8
         or args.check_native_pair_int8 is not None
+        or args.check_mtp_handoff is not None
         or args.check_ordered_segment
         or args.check_draft_suffix
         or args.check_draft_int8
@@ -383,6 +390,18 @@ def configuration(args):
         if set(options) - {reader, "ri_prompt"} or any(len(p) < 3 for p in prompts):
             raise ValueError("Use fixed INT8 prompts with 3..16 rows and no other hooks except AR --ri-prompt")
         options["ri_int8_mtp_prompt_routes" if args.mtp else "ri_int8_prompt_routes"] = options.pop(reader)
+    if args.check_mtp_handoff is not None:
+        prompts = [args.prompt_ids] + ([args.interleave_ids] if args.interleave_ids else [])
+        if (
+            set(options) != {"ri_int8_mtp_routes"}
+            or args.check_fast is not True
+            or not 2 <= args.max_tokens <= 16
+            or any(len(p) < 3 for p in prompts)
+        ):
+            raise ValueError(
+                "Use --check-mtp-handoff only with verified TP8 k=1 INT8 device routes, 3..16 inputs and 2..16 outputs"
+            )
+        options["mtp_handoff"] = _native_paths(args.check_mtp_handoff, options["ri_int8_mtp_routes"])
     if tp4 and set(options) != {_TP4_INT8}:
         raise ValueError("TP4 W8A8 is an exclusive AR check")
     return options
@@ -689,6 +708,42 @@ def _pair_reader(options, name):
     return "ri_int8_mtp_routes" if "ri_int8_mtp_routes" in options else "ri_int8_routes"
 
 
+def _drift_progress(stats, prior, prefixes):
+    # Even a rank-local upstream difference is cumulative evidence. A later
+    # request must not erase an earlier difference or fabricate progress.
+    drift = stats.get("drift")
+    added = stats["calls"] - prior.get("calls", 0)
+    if not isinstance(drift, dict):
+        return False
+    for name, item in drift.items():
+        last = prior.get("drift", {}).get(name, {})
+        if not isinstance(item, dict) or set(item) != {"changed", "max_abs", "components"}:
+            return False
+        changed, maximum, components = item["changed"], item["max_abs"], item["components"]
+        if (
+            type(changed) is not int
+            or type(maximum) not in (int, float)
+            or not math.isfinite(maximum)
+            or not isinstance(components, dict)
+            or bool(changed) != bool(components)
+            or maximum < last.get("max_abs", 0)
+            or not last.get("components", {}).keys() <= components.keys()
+        ):
+            return False
+        delta = changed - last.get("changed", 0)
+        if not 0 <= delta <= added or (not delta and maximum != last.get("max_abs", 0)):
+            return False
+        if any(
+            not isinstance(k, str)
+            or not k.startswith(prefixes)
+            or type(n) is not int
+            or not 0 <= n - last.get("components", {}).get(k, 0) <= delta
+            for k, n in components.items()
+        ):
+            return False
+    return True
+
+
 def _native_pair_coverage(stats, prior, reader, report, prompt_rows):
     counts = {
         "calls",
@@ -728,37 +783,8 @@ def _native_pair_coverage(stats, prior, reader, report, prompt_rows):
         return False
     calls, rows = stats["calls"], stats["rows"]
     added = calls - prior.get("calls", 0)
-    # Even a rank-local upstream difference is cumulative evidence. A later
-    # request must not erase an earlier difference or fabricate progress.
-    drift = stats["drift"]
-    if not isinstance(drift, dict):
+    if not _drift_progress(stats, prior, ("4.", "5.")):
         return False
-    for name, item in drift.items():
-        last = prior.get("drift", {}).get(name, {})
-        if not isinstance(item, dict) or set(item) != {"changed", "max_abs", "components"}:
-            return False
-        changed, maximum, components = item["changed"], item["max_abs"], item["components"]
-        if (
-            type(changed) is not int
-            or type(maximum) not in (int, float)
-            or not math.isfinite(maximum)
-            or not isinstance(components, dict)
-            or bool(changed) != bool(components)
-            or maximum < last.get("max_abs", 0)
-            or not last.get("components", {}).keys() <= components.keys()
-        ):
-            return False
-        delta = changed - last.get("changed", 0)
-        if not 0 <= delta <= added or (not delta and maximum != last.get("max_abs", 0)):
-            return False
-        if any(
-            not isinstance(k, str)
-            or not k.startswith(("4.", "5."))
-            or type(n) is not int
-            or not 0 <= n - last.get("components", {}).get(k, 0) <= delta
-            for k, n in components.items()
-        ):
-            return False
     # The original blocks still run, using these same target readers for
     # prompts too. Do not attribute the independent draft rows to this pair.
     experts = report[reader]
@@ -831,12 +857,41 @@ def _fused_tail_coverage(stats, baseline, prior, prompt_rows):
     )
 
 
-def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows=None, output_rows=None):
+def validate_reports(
+    replies, tp, options, verify, previous=None, *, prompt_rows=None, output_rows=None, metrics=None
+):
     reports = dict(replies)
     if len(replies) != tp or set(reports) != set(range(tp)):
         raise RuntimeError("Incomplete acceleration reports from TP workers")
     if any(set(report) != set(options) for report in reports.values()):
         raise RuntimeError("Missing acceleration path in worker reports")
+    if "mtp_handoff" in options:
+        if __package__:
+            from .ri_mtp_handoff_910a import validate
+        else:
+            from ri_mtp_handoff_910a import validate
+        if tp != 8 or verify is not True or set(options) != {"ri_int8_mtp_routes", "mtp_handoff"}:
+            raise RuntimeError("Expected verified TP8 MTP handoff")
+        validate(reports, previous, prompt_rows, output_rows, metrics)
+        # Project the same snapshots into the two existing strict validators.
+        # Neither path may claim the other path's reader counts or drift.
+        for name, source in (("native_pair_int8", options["mtp_handoff"]), ("draft_int8", "ri_int8_mtp_routes")):
+            paths = {"ri_int8_mtp_routes": options["ri_int8_mtp_routes"], name: source}
+            current = _branch(reports, name)
+            prior = _branch(previous, name) if previous else None
+            _validate_paths(current, tp, paths, verify, prior, prompt_rows, output_rows)
+        return reports
+    return _validate_paths(reports, tp, options, verify, previous, prompt_rows, output_rows)
+
+
+def _branch(reports, name):
+    return {
+        rank: {"ri_int8_mtp_routes": r["ri_int8_mtp_routes"], name: r["mtp_handoff"][name]}
+        for rank, r in reports.items()
+    }
+
+
+def _validate_paths(reports, tp, options, verify, previous, prompt_rows, output_rows):
     tp4_counts = {}
     if _TP4_INT8 in options:
         if tp != 4 or len(options) != 1 or verify is not True:
@@ -900,6 +955,7 @@ def validate_reports(replies, tp, options, verify, previous=None, *, prompt_rows
                 or options[name] != "ri_int8_mtp_routes"
                 or set(report) != {name, "ri_int8_mtp_routes"}
                 or not _draft_int8_coverage(stats, previous[rank][name] if previous else {}, report, prompt_rows)
+                or not _drift_progress(stats, previous[rank][name] if previous else {}, ("40.",))
                 or not _valid_observation(name, stats, reports[0][name], last)
             ):
                 raise RuntimeError(f"Incomplete INT8 draft suffix coverage on rank {rank}: {stats}")
@@ -1137,6 +1193,10 @@ class FastWorker:
             or set(options) != {"draft_int8", "ri_int8_mtp_routes"}
         ):
             raise ValueError("The INT8 draft suffix requires only verified MTP device routes")
+        if "mtp_handoff" in options:
+            if verify is not True or set(options) != {"mtp_handoff", "ri_int8_mtp_routes"}:
+                raise ValueError("The MTP handoff requires only verified MTP device routes")
+            handoff_libs = _native_paths(options["mtp_handoff"], options["ri_int8_mtp_routes"])
         for name in _INT8_PAIRS & options.keys():
             reader = _pair_reader(options, name)
             if (
@@ -1162,8 +1222,13 @@ class FastWorker:
         with ExitStack() as stack:
             # Destroy dependent recordings before closing their INT8 readers,
             # regardless of the order of options received over RPC.
+            if "mtp_handoff" in options:
+                from ri_mtp_handoff_910a import install
+
+                ops = install(stack, self.model_runner, options["ri_int8_mtp_routes"], handoff_libs)
             dependents = {"ri_joined_bridge", "draft_int8", *_INT8_PAIRS}
-            for name in sorted(options, key=lambda key: key in dependents):
+            remaining = (name for name in options if name not in ops)
+            for name in sorted(remaining, key=lambda key: key in dependents):
                 path = options[name]
                 if name == "ri_gdn":
                     ops[name] = _attach_ri(stack, self.model_runner.get_model(), verify)
@@ -1251,7 +1316,15 @@ class FastWorker:
             self._fast_stack = stack.pop_all()
         return self.rank
 
-    def fast_stats_910a(self):
+    def fast_stats_910a(self, *request):
+        if "mtp_handoff" in self._fast_ops:
+            joint = self._fast_ops["mtp_handoff"].finish(*request)
+            return self.rank, {
+                "mtp_handoff": joint,
+                "ri_int8_mtp_routes": self._fast_ops["ri_int8_mtp_routes"].stats(),
+            }
+        if request:
+            raise ValueError("Request evidence is only for the MTP handoff")
         return self.rank, {name: op.stats() for name, op in self._fast_ops.items()}
 
     def release_fast_910a(self):

@@ -674,7 +674,10 @@ def _main(cleanup):
             print("INT8_HEAD_ROWS", counts, flush=True)
             previous = counts
         if fast_options:
-            replies = engine.collective_rpc("fast_stats_910a")
+            if "mtp_handoff" in fast_options:
+                replies = engine.collective_rpc("fast_stats_910a", args=(prompt, tokens, metrics))
+            else:
+                replies = engine.collective_rpc("fast_stats_910a")
             previous_fast = fast.validate_reports(
                 replies,
                 args.tp_size,
@@ -683,6 +686,7 @@ def _main(cleanup):
                 previous_fast,
                 prompt_rows=len(prompt),
                 output_rows=len(tokens),
+                metrics=metrics,
             )
             print("FAST_STATS", json.dumps(previous_fast, allow_nan=False), flush=True)
         if args.trace and iteration == 0:
