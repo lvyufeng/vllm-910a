@@ -1035,7 +1035,7 @@ args=(--model "${model:?}" --real --tp-size 8 --kv-cache-mib 256 --max-num-batch
 
 ### 短前缀与输出门合并图
 
-**仅通过 CPU 模拟和本机 Gloo 回环，尚无 910A 正确性或性能结论。** `--ri-join-qsa` 把 1、2 行解码的稠密注意力、sigmoid 输出门、FP16 投影、私有 TP 求和、MLP 前的 HC 残差合并与归一化放入[同一张图](../../tools/ri_qsa_bridge_910a.py)。目标每步十处 QSA，投机草稿每步另有一处。每个位置按实际出现的行数录制，复用原有投影图的位置；不新增通信域，不录制整个模型。
+**已在 ts-87 八卡 910A 上完成 `--check-fast` 正确性核对，尚无性能结论；该轮使用私有 CANN 9.2.0 与驱动 25.5.0，不是锁定的 9.3.0.P252 与 26.1.0。** `--ri-join-qsa` 把 1、2 行解码的稠密注意力、sigmoid 输出门、FP16 投影、私有 TP 求和、MLP 前的 HC 残差合并与归一化放入[同一张图](../../tools/ri_qsa_bridge_910a.py)。目标每步十处 QSA，投机草稿每步另有一处。每个位置按实际出现的行数录制，复用原有投影图的位置；不新增通信域，不录制整个模型。
 
 在已分配的卡和授权本地模型上先独立验证定长注意力和[本层投影合并图](#注意力投影与本层残差合并图)。以下沿用该节的 `attention_args`，每条命令另起进程。第一条保留原分页注意力，第二条单独录制定长注意力，第三条仅在解码时把定长注意力与输出门并入投影图。三者预填充的计算路径不完全相同。仅支持 TP4/8 自回归或 TP8 单步投机，完整提示 3–16 行，生成 2–16 个词元；投机须实际运行草稿解码才有覆盖证据。
 
@@ -1052,3 +1052,20 @@ args=(--model "${model:?}" --real --tp-size 8 --kv-cache-mib 256 --max-num-batch
 TP8 可在分别通过后，给[分页递推与本层残差合并图](#分页递推与本层残差合并图)或[固定网格预填充与联合解码](#固定网格预填充与联合解码)的命令加 `--ri-join-qsa`。此时每处目标 QSA 还核对前面三层 GDN 的恢复列，物理页号可以因分片而异。检查发生在这些 GDN 层已交接之后，不提供跨层回滚。不能与 `--ri-qsa`、两种 TBE 路径、`--ri-gdn`、`--ri-pages`、跟踪、PD 或 `--time-ri-joined` 同用。去掉 `--ri-join-qsa` 并重启即恢复原投影合并图。逐次复算和主机表决不用于测速。
 
 本机可运行 `OMP_NUM_THREADS=1 python -m pytest -q tests/cpu/test_ri_qsa_bridge.py tests/cpu/check_ri_qsa_bridge_gloo.py`。四进程模拟自回归，八进程模拟带固定网格专家和分页递推的投机解码。用不同物理页号、相同逻辑前缀验证归约顺序，再分别在一个分片破坏写槽、录制掩码或交接前的门控结果，检查全组停止的位置。
+
+#### ts-87 八卡核对（2027-01-01）
+
+环境：ts-87，8 × 910A（SoC 102），驱动 25.5.0，私有 CANN 9.2.0（独立目录；系统 CANN 8.5.0 与 `/etc/Ascend` 记录未改），Python 3.12.16、torch 2.14.0+cpu、torch-npu 2.14.0，锁定的 vLLM 0.36.0 与 vllm-ascend `fe469861a172`；独立安装前缀 8,407 个文件逐项核对，运行时清单 SHA-256 `814246b07a626464abf072e556c4417e5aeaccd696fad3b61a8649cf38d60aae`；模型为 `/data/models/Qwen4-35B-A3B` 的 33 个真实分片。
+
+先在同一张卡上通过单卡检查（`probe_live_gdn_910a`、`probe_ri_qsa_910a`、`probe_fused_gdn_910a`、`probe_fused_hc_910a --check-bridge`、`probe_fused_moe_910a --verify`、`probe_ri_experts_910a`），再按上节 `attention_args` 逐条另起进程，每条都正常退出并 `FAST_RELEASED ranks=8`：
+
+| 命令 | 三次 `DECODE_OK` 输出 | 每卡计数（第三次请求累计） |
+|---|---|---|
+| 仅 `--ri-fused-bridge` | `11751 13 561 6511 314 9338 369 524`；`98116 3709 97155 101857 97035 96718 96328 102357`；`11751 13 561 6511 314 9564 369 19241` | `ri_fused_bridge` `calls=verify_calls=native_checked=600` |
+| `--ri-join-attention` | `11751 13 561 6511 314 9338 369 524`；`98116 3709 97155 101857 97035 96718 96328 102357`；`11751 13 561 6511 314 9338 369 524` | `ri_join_attention` `calls=verify_calls=native_checked=handoffs=615`，`graphs=41` |
+| `--ri-join-attention --ri-qsa` | 与上一行三次逐词元相同 | 另 `ri_qsa` `calls=verify_calls=198`、`fallbacks=0` |
+| `--ri-join-attention --ri-join-qsa` | 与上一行三次逐词元相同 | `ri_join_qsa` `calls=verify_calls=165=ri_join_attention.qsa_calls`，`graphs=11`（已计入 `ri_join_attention.graphs`），`rows=330`，每请求 12 条 `steps`，`max_abs` 0.000977–0.003906 |
+
+三次 `MTP_STATS` 均为草稿 4/5/4、接受 3/3/3、拒绝 1/2/1。基线第三次英文请求从第 6 步起变为 `9564 369 19241`，与[八卡投机短请求](#八卡投机短请求)记录的未加速基线第五次分叉一致；三条合并图命令的第三次请求未出现该分叉。
+
+限制：本模式逐次复算并做主机表决，不能据此衡量加速比；本轮只在私有 CANN 9.2.0 上核对，锁定环境（CANN 9.3.0.P252、驱动 26.1.0）未复测；只覆盖 5 行英文提示、3 行中文提示、8 个生成词元、TP8 单步投机；未与分页递推、真八位专家或固定网格预填充联合运行。

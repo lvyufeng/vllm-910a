@@ -2,6 +2,7 @@
 
 ## 0.2.0.dev0 — vLLM 0.36.0 实验版
 
+- [短前缀与输出门合并图](docs/experiments/fast036.md#短前缀与输出门合并图)在 ts-87 八卡 910A 上完成 `--check-fast` 核对：三条命令的三次输出逐词元相同，`ri_join_qsa` 的 `calls=verify_calls=ri_join_attention.qsa_calls`。该轮使用私有 CANN 9.2.0 与驱动 25.5.0，不是锁定环境，也没有性能结论。
 - 增加[双层 W8A8 合成对照](docs/experiments/fast036.md#双层图内重算真八位路由专家)。八卡单机可用 `--synthetic --check-pair` 验证两层连续回放、路由缓冲复用、页切换和第二列恢复，不加载模型或启用生成。
 - 增加[八卡合并图分片预检](docs/experiments/fast036.md#八卡合成对照与分片预检)，区分合成专家和只读本地权重。以独立通信域验证 W8A8、本地相加、跨卡求和及 HC，不改变模型或服务的默认配置。
 - 新增[图内物理页读写](docs/experiments/fast036.md#动态物理页与交错请求)与[八卡真八位生成对照](docs/experiments/fast036.md#八卡真八位生成对照)。分别在 TP8 投机和 TP8 自回归下校验，均只由离线参数显式开启，未改变默认部署。四卡短提示输入投影补零未通过精确对照，不发布该替换。
