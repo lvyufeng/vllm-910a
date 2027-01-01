@@ -2,6 +2,7 @@
 
 ## 0.2.0.dev0 — vLLM 0.36.0 实验版
 
+- ts-87（私有 CANN 9.2.0、驱动 25.5.0）通过[合并专家整模生成](docs/experiments/fast036.md#专家与跨层合并图候选)与[固定网格链路的两种组合](docs/experiments/fast036.md#固定网格预填充与联合解码)：链路本身与链路加 `--ri-join-qsa` 的三次请求均正常退出，各图计数满足文档给出的等式。
 - ts-87（私有 CANN 9.2.0、驱动 25.5.0）补上三处设备结果：[分页图内的融合递推](docs/experiments/fast036.md#分页图内的融合递推)八卡预检与三次请求通过；[合并专家分片预检](docs/experiments/fast036.md#八卡合成对照与分片预检)在合成与真实第 0 层分片上通过；[联合图重复请求计时](docs/experiments/fast036.md#联合图重复请求计时)的逐次核对与对照组通过，计时入口因跨卡路由表决不一致而停止，仍无计时结果。
 - [真八位专家的固定网格预填充](docs/experiments/fast036.md#真八位专家的固定网格预填充)在 ts-87 取得首个八卡结果：单卡预检与原长度基线通过，`--ri-int8-prompt` 因各卡 FP16 路由权重位型不一致被跨卡表决拒绝，固定网格提示录制在这份模型的 TP8 切分下保持关闭。
 - [短前缀与输出门合并图](docs/experiments/fast036.md#短前缀与输出门合并图)在 ts-87 八卡 910A 上完成 `--check-fast` 核对：三条命令的三次输出逐词元相同，`ri_join_qsa` 的 `calls=verify_calls=ri_join_attention.qsa_calls`。该轮使用私有 CANN 9.2.0 与驱动 25.5.0，不是锁定环境，也没有性能结论。
