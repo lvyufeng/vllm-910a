@@ -33,7 +33,15 @@ def _routes(graph):
     # bank. Only the qualification pass sends route bits to the CPU group.
     import torch
 
-    return graph.ids.detach().cpu().tolist(), graph.weights.detach().cpu().view(torch.int16).tolist()
+    if __package__:
+        from .ri_int8_910a import RouteTag
+    else:
+        from ri_int8_910a import RouteTag
+
+    return RouteTag(
+        graph.ids.detach().cpu().tolist(),
+        graph.weights.detach().cpu().view(torch.int16).tolist(),
+    )
 
 
 class Warm:

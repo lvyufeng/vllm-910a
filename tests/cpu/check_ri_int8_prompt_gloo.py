@@ -49,7 +49,7 @@ def _rank(rank, root):
         patch.setattr(torch, "npu", npu, raising=False)
         vote = prompt.worker_vote()
         sums = 0
-        for fault in ("tail", "route", "bad-id", "rows", "site", "weight"):
+        for fault in ("tail", "route", "bad-id", "rows", "site", "weight", "weight-ulp"):
             with ExitStack() as scope, torch.inference_mode():
                 op = Experts()
                 op.damage = False
@@ -78,7 +78,19 @@ def _rank(rank, root):
                     elif fault == "site":
                         reader.site = 40
                     elif fault == "weight":
+                        weights.view(torch.int16)[0, 1] ^= 8
+                    elif fault == "weight-ulp":
                         weights.view(torch.int16)[0, 1] ^= 1
+                if fault == "weight-ulp":
+                    # One unit in the last place stays inside the accepted
+                    # distance: the vote passes and the local result is exact.
+                    result = reader(x, weights, ids)
+                    torch.testing.assert_close(
+                        result.float(), live._expected(x, ids, weights).float(), rtol=0, atol=0
+                    )
+                    assert not reader.closed
+                    dist.barrier()
+                    continue
                 pattern = "Peer rejected"
                 if rank == 3 and fault in ("bad-id", "tail"):
                     pattern = "Invalid INT8 device route" if fault == "bad-id" else "wrote inactive rows"
@@ -88,7 +100,7 @@ def _rank(rank, root):
                 if rank == 3 and fault == "bad-id":
                     assert op.calls == 6
             dist.barrier()
-        assert sums == 36
+        assert sums == 42
 
 
 def test_single_rank_rejection_precedes_upstream_sum(tmp_path, monkeypatch):

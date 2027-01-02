@@ -32,6 +32,53 @@ def _check_stream(op, stream):
         raise RuntimeError("Cannot nest INT8 model-RI in a stream capture")
 
 
+# The 0.36 model does not produce bit-identical router weights on every TP8
+# shard: the measured spread on ts-87 is one unit in the last place of the FP16
+# encoding, with the selected ids identical. Route agreement therefore compares
+# the ids exactly and the weights within this many units of the same-signed
+# encoding. Anything wider is still a rejected disagreement.
+ROUTE_ULPS = 2
+
+
+class RouteTag:
+    """One snapshot of the selected routes, comparable across ranks and runs."""
+
+    def __init__(self, ids, weights):
+        self.ids = ids
+        self.weights = weights
+
+    def __eq__(self, other):
+        if not isinstance(other, RouteTag):
+            return NotImplemented
+        return self.ids == other.ids and _weights_agree(self.weights, other.weights)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    __hash__ = None
+
+
+def _weights_agree(mine, theirs, ulps=ROUTE_ULPS):
+    # ``weights`` holds the FP16 bit patterns as signed 16-bit integers.
+    if len(mine) != len(theirs):
+        return False
+    for row_a, row_b in zip(mine, theirs, strict=True):
+        if len(row_a) != len(row_b):
+            return False
+        for a, b in zip(row_a, row_b, strict=True):
+            if a == b:
+                continue
+            ua, ub = a & 0xFFFF, b & 0xFFFF
+            if not (ua & 0x7FFF) and not (ub & 0x7FFF):
+                continue  # +0 and -0 carry the same weight
+            if (ua >> 15) != (ub >> 15) or (ua & 0x7C00) == 0x7C00 or (ub & 0x7C00) == 0x7C00:
+                return False  # opposite signs, or a non-finite value that is not identical
+            if abs((ua & 0x7FFF) - (ub & 0x7FFF)) > ulps:
+                return False
+    return True
+
+
 @contextmanager
 def _record_head(graph):
     lib = graph.op.lib

@@ -359,14 +359,17 @@ class FixedPromptExpert(ri.ExpertReplay):
                     raise RuntimeError("Missing joined INT8 preflight")
                 self.shapes[n] += 1
                 return result
-            # Same logical routes on all shards, including the bit pattern
-            # after narrowing. Never include routing data in errors or stats.
+            # Same logical routes on all shards: exact ids and FP16 weights
+            # within the accepted unit distance. Never include routing data in
+            # errors or stats.
             tag = (
                 self.site,
                 self.calls,
                 n,
-                topk_ids.cpu().tolist(),
-                topk_weights.half().cpu().view(torch.int16).tolist(),
+                ri.RouteTag(
+                    topk_ids.cpu().tolist(),
+                    topk_weights.half().cpu().view(torch.int16).tolist(),
+                ),
             )
         except BaseException:
             if joined and self._dispatch is None:
