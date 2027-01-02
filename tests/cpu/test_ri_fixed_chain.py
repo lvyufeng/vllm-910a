@@ -164,7 +164,7 @@ def dispatch(lab, n, seed, *, corrupt=None):
     if corrupt == "invalid":
         ids[-1, 0] = 256
     if corrupt == "weight":
-        weights.view(torch.int16)[0, 0] ^= 64
+        weights.view(torch.int16)[0, 0] ^= 256
     if corrupt == "site":
         reader.site += 1
     if corrupt == "workspace":

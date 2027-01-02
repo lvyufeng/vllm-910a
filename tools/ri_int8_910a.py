@@ -32,13 +32,17 @@ def _check_stream(op, stream):
         raise RuntimeError("Cannot nest INT8 model-RI in a stream capture")
 
 
-# The 0.36 model does not produce bit-identical router weights on every TP8
-# shard: on ts-87 the selected ids were identical while the weights differed by
-# one unit in the last place of the FP16 encoding on prompts and by up to six
-# units on decode rows. Route agreement therefore compares the ids exactly and
-# the weights within this many units of the same-signed encoding. Anything
-# wider is still a rejected disagreement.
-ROUTE_ULPS = 16
+# The 0.36 model does not reproduce router weights bit for bit. On ts-87 the
+# selected experts were always the same set while the FP16 weights differed by
+# one to eight units in the last place between the eight shards of one request,
+# by up to 23 units between two requests with the same prompt, and one
+# comparison saw two tied experts in swapped slot order. Route agreement
+# therefore compares, per row, the selected ids exactly -- as a set, since the
+# slot order of tied experts is not a routing decision and the weight belongs
+# to its id -- and the weight of each id within this many units of the
+# same-signed encoding, about 2.8 times the largest measured distance.
+# Anything wider, and any different expert, is still a rejected disagreement.
+ROUTE_ULPS = 64
 
 
 class RouteTag:
@@ -47,11 +51,20 @@ class RouteTag:
     def __init__(self, ids, weights):
         self.ids = ids
         self.weights = weights
+        self.rows = _canonical_rows(ids, weights)
 
     def __eq__(self, other):
         if not isinstance(other, RouteTag):
             return NotImplemented
-        return self.ids == other.ids and _weights_agree(self.weights, other.weights)
+        if len(self.rows) != len(other.rows):
+            return False
+        for mine, theirs in zip(self.rows, other.rows, strict=True):
+            if len(mine) != len(theirs):
+                return False
+            for (id_a, weight_a), (id_b, weight_b) in zip(mine, theirs, strict=True):
+                if id_a != id_b or not _weight_agrees(weight_a, weight_b):
+                    return False
+        return True
 
     def __ne__(self, other):
         result = self.__eq__(other)
@@ -60,24 +73,27 @@ class RouteTag:
     __hash__ = None
 
 
-def _weights_agree(mine, theirs, ulps=ROUTE_ULPS):
+def _canonical_rows(ids, weights):
+    # Sort each row by id so that a tie that swaps two slots compares equal
+    # while a different expert, or a weight that moved to another id, does not.
+    rows = []
+    for row_ids, row_weights in zip(ids, weights, strict=True):
+        if len(row_ids) != len(row_weights):
+            raise ValueError("Route snapshot rows disagree")
+        rows.append(tuple(sorted(zip(row_ids, row_weights, strict=True))))
+    return tuple(rows)
+
+
+def _weight_agrees(mine, theirs, ulps=ROUTE_ULPS):
     # ``weights`` holds the FP16 bit patterns as signed 16-bit integers.
-    if len(mine) != len(theirs):
-        return False
-    for row_a, row_b in zip(mine, theirs, strict=True):
-        if len(row_a) != len(row_b):
-            return False
-        for a, b in zip(row_a, row_b, strict=True):
-            if a == b:
-                continue
-            ua, ub = a & 0xFFFF, b & 0xFFFF
-            if not (ua & 0x7FFF) and not (ub & 0x7FFF):
-                continue  # +0 and -0 carry the same weight
-            if (ua >> 15) != (ub >> 15) or (ua & 0x7C00) == 0x7C00 or (ub & 0x7C00) == 0x7C00:
-                return False  # opposite signs, or a non-finite value that is not identical
-            if abs((ua & 0x7FFF) - (ub & 0x7FFF)) > ulps:
-                return False
-    return True
+    if mine == theirs:
+        return True
+    ua, ub = mine & 0xFFFF, theirs & 0xFFFF
+    if not (ua & 0x7FFF) and not (ub & 0x7FFF):
+        return True  # +0 and -0 carry the same weight
+    if (ua >> 15) != (ub >> 15) or (ua & 0x7C00) == 0x7C00 or (ub & 0x7C00) == 0x7C00:
+        return False  # opposite signs, or a non-finite value that is not identical
+    return abs((ua & 0x7FFF) - (ub & 0x7FFF)) <= ulps
 
 
 @contextmanager

@@ -203,12 +203,42 @@ def corrupt_route(patch, fault):
         x, weights, ids = original(n, seed)
         if seed == 111:
             if fault == "weight":
-                weights.view(torch.int16)[0, 0] ^= 64
+                weights.view(torch.int16)[0, 0] ^= 256
             else:
                 ids[0, 0] = 256 if fault == "invalid" else int(ids[0, 0]) ^ 1
         return x, weights, ids
 
     patch.setattr(sim, "_case", change)
+
+
+def tie_route(patch):
+    # Two slots whose gate values tie may come back in the other order on a
+    # later request: same experts, same weights per expert, swapped slots.
+    original = sim._case
+
+    def change(n, seed):
+        x, weights, ids = original(n, seed)
+        if seed == 111:
+            ids, weights = ids.clone(), weights.clone()
+            ids[0, 0], ids[0, 1] = ids[0, 1].clone(), ids[0, 0].clone()
+            weights[0, 0], weights[0, 1] = weights[0, 1].clone(), weights[0, 0].clone()
+        return x, weights, ids
+
+    patch.setattr(sim, "_case", change)
+
+
+def test_repeat_accepts_tied_route_order(monkeypatch, tmp_path):
+    with ExitStack() as stack, torch.inference_mode():
+        lab = RepeatLab(monkeypatch, stack, tmp_path, mtp=False)
+        lab.start()
+        lab.run()
+        lab.validate(lab.reports())
+        lab.worker.arm_ri_reuse_910a(2)
+        lab.step(3, 100)
+        tie_route(monkeypatch)
+        lab.step(1, 110)
+        assert not lab.check.closed and lab.parent.warm.reusing
+        lab.close()
 
 
 @pytest.mark.parametrize("fault", ["order", "route", "weight", "invalid", "deferred", "mutate", "reader", "graph"])
