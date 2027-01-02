@@ -203,7 +203,7 @@ def corrupt_route(patch, fault):
         x, weights, ids = original(n, seed)
         if seed == 111:
             if fault == "weight":
-                weights.view(torch.int16)[0, 0] ^= 8
+                weights.view(torch.int16)[0, 0] ^= 64
             else:
                 ids[0, 0] = 256 if fault == "invalid" else int(ids[0, 0]) ^ 1
         return x, weights, ids

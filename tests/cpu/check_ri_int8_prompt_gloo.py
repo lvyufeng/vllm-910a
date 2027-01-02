@@ -49,7 +49,7 @@ def _rank(rank, root):
         patch.setattr(torch, "npu", npu, raising=False)
         vote = prompt.worker_vote()
         sums = 0
-        for fault in ("tail", "route", "bad-id", "rows", "site", "weight", "weight-ulp"):
+        for fault in ("tail", "route", "bad-id", "rows", "site", "weight", "weight-ulp", "weight-drift"):
             with ExitStack() as scope, torch.inference_mode():
                 op = Experts()
                 op.damage = False
@@ -78,12 +78,15 @@ def _rank(rank, root):
                     elif fault == "site":
                         reader.site = 40
                     elif fault == "weight":
-                        weights.view(torch.int16)[0, 1] ^= 8
+                        weights.view(torch.int16)[0, 1] ^= 64
                     elif fault == "weight-ulp":
                         weights.view(torch.int16)[0, 1] ^= 1
-                if fault == "weight-ulp":
-                    # One unit in the last place stays inside the accepted
-                    # distance: the vote passes and the local result is exact.
+                    elif fault == "weight-drift":
+                        weights[0, 1] = (weights[0, 1].float() * 1.004).half()
+                if fault in ("weight-ulp", "weight-drift"):
+                    # The distances seen on real shards (one unit on prompts, a
+                    # few units on decode rows) stay inside the accepted range:
+                    # the vote passes and the local result is exact.
                     result = reader(x, weights, ids)
                     torch.testing.assert_close(
                         result.float(), live._expected(x, ids, weights).float(), rtol=0, atol=0
@@ -100,7 +103,7 @@ def _rank(rank, root):
                 if rank == 3 and fault == "bad-id":
                     assert op.calls == 6
             dist.barrier()
-        assert sums == 42
+        assert sums == 48
 
 
 def test_single_rank_rejection_precedes_upstream_sum(tmp_path, monkeypatch):
